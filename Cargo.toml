@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["crates/oxide-core", "crates/oxide-http", "crates/oxide-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.100"
+
+[workspace.dependencies]
+oxide-core = { path = "crates/oxide-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1.54", default-features = false }
+tokio-util = { version = "0.7", default-features = false }
+tracing = "0.1"
+url = "2.5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "unwind"
+
+# Small, fast-to-build profile for local iteration on the UI.
+[profile.dev.package."*"]
+opt-level = 2

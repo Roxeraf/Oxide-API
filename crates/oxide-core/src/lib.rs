@@ -1,0 +1,12 @@
+//! Oxide API core: the request model, `{{variable}}` resolution and response
+//! formatting. No I/O and no UI dependencies, so the desktop app, a future
+//! CLI and a future MCP server can all share it.
+
+pub mod format;
+pub mod model;
+pub mod resolve;
+pub mod vars;
+
+pub use model::{ApiKeyLocation, Auth, Body, KeyValue, Method, RequestSettings, RequestSpec};
+pub use resolve::{ResolveError, ResolvedBody, ResolvedHeader, ResolvedRequest, resolve};
+pub use vars::{UnresolvedVariables, Variables};
