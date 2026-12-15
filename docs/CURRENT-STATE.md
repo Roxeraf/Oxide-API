@@ -37,6 +37,8 @@ screenshots (and, for storage, by inspecting the files written).
 |---|---|
 | Request tabs: new (Ctrl+T), close (Ctrl+W, asks when unsaved), dirty marker, reopen focuses the existing tab | UI |
 | Quit (Ctrl+Q) asks when tabs have unsaved changes | UI |
+| Command palette (Ctrl+K, or the search field in the toolbar): one search over open tabs, saved requests (name, URL, method, collection/folder), recent history, environments and commands; grouped, ranked (substring and word-initial matches, every word must match), match highlighting, shortcut hints from the keymap; `>` or Ctrl+Shift+P for commands only, Ctrl+E for environments only; Enter opens (or focuses the already open tab), Esc clears then closes | UI + unit tests |
+| Shortcuts: Ctrl+Shift+S save as, Ctrl+O import, Ctrl+Alt+C copy as cURL | UI |
 | Save (Ctrl+S): updates the saved request, or asks for name and collection (existing or new) | UI + files |
 | Collections as TOML files (one file per request, folders, deterministic order) | tests (round trip, rename, move, delete cleanup) + files |
 | Sidebar tree with filter, collapse, context menu: open, copy as cURL, rename, duplicate, move, delete, new request/folder, collection variables, reveal in file manager | UI + files (rename, duplicate, delete, variables); tests (move) |

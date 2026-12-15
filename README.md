@@ -52,7 +52,10 @@ cargo run --release -p oxide-http --example test_server
 Then send `localhost:8787/json`, `localhost:8787/slow/3000` or `localhost:8787/json-large/900000`.
 
 Keyboard (`⌘` on macOS): `Ctrl+Enter` send · `Esc` cancel · `Ctrl+L` focus URL ·
-`Ctrl+S` save · `Ctrl+T` new tab · `Ctrl+W` close tab · `Ctrl+Q` quit.
+`Ctrl+S` save · `Ctrl+T` new tab · `Ctrl+W` close tab · `Ctrl+Q` quit ·
+`Ctrl+K` command palette (tabs, requests, history, environments, commands; `>` for
+commands only) · `Ctrl+Shift+P` commands · `Ctrl+E` switch environment ·
+`Ctrl+Shift+S` save as · `Ctrl+O` import · `Ctrl+Alt+C` copy as cURL.
 
 Data lives in the OS data directory (`~/.local/share/oxide-api`,
 `~/Library/Application Support/Oxide API`, `%APPDATA%\Oxide API`); override with

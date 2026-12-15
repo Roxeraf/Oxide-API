@@ -7,6 +7,8 @@
 extern crate gpui_kit as gpui;
 
 mod auth_editor;
+mod command_palette;
+mod commands;
 mod dialogs;
 mod json_tree_view;
 mod large_text;
@@ -32,7 +34,19 @@ actions!(
         SaveRequest,
         NewTab,
         CloseTab,
-        Quit
+        Quit,
+        // Command palette and the commands only it (or a shortcut) reaches.
+        OpenPalette,
+        OpenCommands,
+        SwitchEnvironment,
+        SaveRequestAs,
+        Import,
+        CopyAsCurl,
+        EditEnvironments,
+        ExportAll,
+        NewCollection,
+        ToggleLayout,
+        ClearHistory
     ]
 );
 
@@ -139,6 +153,12 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(key!("t"), NewTab, None),
         KeyBinding::new(key!("w"), CloseTab, None),
         KeyBinding::new(key!("q"), Quit, None),
+        KeyBinding::new(key!("k"), OpenPalette, None),
+        KeyBinding::new(key!("shift-p"), OpenCommands, None),
+        KeyBinding::new(key!("e"), SwitchEnvironment, None),
+        KeyBinding::new(key!("shift-s"), SaveRequestAs, None),
+        KeyBinding::new(key!("o"), Import, None),
+        KeyBinding::new(key!("alt-c"), CopyAsCurl, None),
     ]);
 }
 

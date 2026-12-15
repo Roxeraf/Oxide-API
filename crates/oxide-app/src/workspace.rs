@@ -24,10 +24,12 @@ use oxide_core::collection::{Collection, Environment, Example, Item, SavedReques
 use oxide_core::{Auth, RequestSpec, Variables};
 use oxide_storage::{FileStore, History, HistoryEntry, HistoryLimits, KeyringStore, SecretStore};
 
+use crate::command_palette::{self, Mode as PaletteMode, Target as PaletteTarget};
 use crate::request_tab::{Origin, RequestTab, TabEvent};
 use crate::{
-    CancelRequest, CloseTab, FocusUrl, NewTab, Quit, SaveRequest, SendRequest, Services,
-    ToggleTheme, style,
+    CancelRequest, ClearHistory, CloseTab, CopyAsCurl, EditEnvironments, ExportAll, FocusUrl,
+    Import, NewCollection, NewTab, OpenCommands, OpenPalette, Quit, SaveRequest, SaveRequestAs,
+    SendRequest, Services, SwitchEnvironment, ToggleLayout, ToggleTheme, style,
 };
 
 pub const NO_ENVIRONMENT: &str = "No environment";
@@ -816,6 +818,105 @@ impl Workspace {
         .detach();
     }
 
+    /// Makes an environment active (`None`: no environment) and remembers it.
+    pub(crate) fn set_active_env(
+        &mut self,
+        id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_env = id;
+        self.refresh_env_select(window, cx);
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    // ---- commands ----
+
+    /// Runs what the user picked in the command palette.
+    pub(crate) fn run_palette_target(
+        &mut self,
+        target: PaletteTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::sidebar::{MenuAction, RowKind, Target};
+        match target {
+            PaletteTarget::Tab(ix) => self.activate(ix, window, cx),
+            PaletteTarget::Request(o) => {
+                let path = self
+                    .collections
+                    .iter()
+                    .find(|c| c.id == o.collection_id)
+                    .and_then(|c| c.find_request(&o.request_id));
+                if let Some(path) = path {
+                    let kind = RowKind::Tree(Target::Request {
+                        cid: o.collection_id,
+                        path,
+                    });
+                    self.menu_action(&kind, MenuAction::Open, window, cx);
+                }
+            }
+            PaletteTarget::History(id) => {
+                self.menu_action(&RowKind::History(id), MenuAction::Open, window, cx)
+            }
+            PaletteTarget::Environment(id) => self.set_active_env(id, window, cx),
+            PaletteTarget::Command(make) => {
+                // Workspace actions are handled on the workspace element, so
+                // dispatch from inside it.
+                if !self.focus.contains_focused(window, cx) {
+                    window.focus(&self.focus, cx);
+                }
+                window.dispatch_action(make(), cx);
+            }
+        }
+    }
+
+    fn save_active_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab().cloned() else {
+            return;
+        };
+        match tab.read(cx).spec(cx) {
+            Ok(spec) => crate::dialogs::save_request(self, tab, spec, window, cx),
+            Err(e) => tab.update(cx, |t, cx| t.show_validation(Some(e), cx)),
+        }
+    }
+
+    pub(crate) fn prompt_new_collection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ws = cx.entity().downgrade();
+        crate::dialogs::prompt_name(
+            window,
+            cx,
+            "New collection",
+            "My Collection",
+            "Create",
+            move |name, window, cx| {
+                ws.update(cx, |this, cx| {
+                    this.add_collection(Collection::new(name), window, cx)
+                })
+                .ok();
+            },
+        );
+    }
+
+    pub(crate) fn confirm_clear_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history_items.is_empty() {
+            self.toast("History is already empty.", window, cx);
+            return;
+        }
+        let ws = cx.entity().downgrade();
+        crate::dialogs::confirm(
+            window,
+            cx,
+            "Clear history?".into(),
+            "All history entries are deleted from this computer.".into(),
+            "Clear history",
+            move |_, cx| {
+                ws.update(cx, |this, cx| this.delete_history(None, cx)).ok();
+            },
+        );
+    }
+
     // ---- rendering ----
 
     fn set_vertical(&mut self, vertical: bool, cx: &mut Context<Self>) {
@@ -858,8 +959,9 @@ impl Workspace {
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
         let env_vars = self.active_environment().map(|e| e.vars.len());
+        let search = self.render_search_trigger(cx);
+        let theme = cx.theme();
         h_flex()
             .h(px(36.))
             .px_3()
@@ -875,6 +977,8 @@ impl Workspace {
                     .text_color(theme.foreground)
                     .child("Oxide API"),
             )
+            .child(div().flex_1())
+            .child(search)
             .child(div().flex_1())
             .child(
                 div()
@@ -930,6 +1034,35 @@ impl Workspace {
                     .tooltip("Toggle light/dark theme")
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx))),
             )
+    }
+
+    /// A quiet search field look-alike that opens the command palette, so the
+    /// palette can be found without knowing its shortcut.
+    fn render_search_trigger(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        h_flex()
+            .id("palette-trigger")
+            .w(px(280.))
+            .h(px(24.))
+            .px_2()
+            .gap_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .hover(|s| s.border_color(theme.muted_foreground))
+            .on_click(cx.listener(|this, _, window, cx| {
+                command_palette::open(this, PaletteMode::All, window, cx)
+            }))
+            .child(div().flex_1().child("Search requests and commands…"))
+            .child(if cfg!(target_os = "macos") {
+                "⌘K"
+            } else {
+                "Ctrl+K"
+            })
+            .into_any_element()
     }
 
     fn render_tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1102,6 +1235,45 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &ToggleTheme, window, cx| this.toggle_theme(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
+                command_palette::open(this, PaletteMode::All, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenCommands, window, cx| {
+                command_palette::open(this, PaletteMode::Commands, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SwitchEnvironment, window, cx| {
+                command_palette::open(this, PaletteMode::Environments, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &SaveRequestAs, window, cx| this.save_active_as(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &Import, window, cx| {
+                    crate::dialogs::import(this, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &CopyAsCurl, window, cx| {
+                if let Some(t) = this.active_tab().cloned() {
+                    t.update(cx, |t, cx| t.copy_curl(window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &EditEnvironments, window, cx| {
+                crate::dialogs::environments(this, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ExportAll, window, cx| {
+                crate::dialogs::export_all(this, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NewCollection, window, cx| {
+                this.prompt_new_collection(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLayout, _, cx| {
+                let v = !this.vertical;
+                this.set_vertical(v, cx);
+                this.save_settings(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ClearHistory, window, cx| {
+                this.confirm_clear_history(window, cx)
+            }))
             .on_drag_move::<ExternalPaths>(cx.listener(|this, _, _, cx| {
                 if !this.file_drag {
                     this.file_drag = true;
