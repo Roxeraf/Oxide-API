@@ -14,7 +14,7 @@ screenshots (and, for storage, by inspecting the files written).
 |---|---|
 | App builds and opens a native window (Linux/X11, Vulkan) | run + screenshot |
 | Send GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS and custom methods | tests + UI |
-| Query parameters, headers (`name=value` / `Name: Value` lines, `#` disables) | unit tests + UI |
+| Query parameters, headers and form/multipart fields as key-value tables: enabled checkbox, trailing empty row, Enter/Tab/Up/Down between cells, multi-line paste splits into rows, inline check of header names, multipart Text/File per field; suggestions for header names, typical values (Content-Type, Accept, …) and `{{variables}}` (Ctrl+Space or typing); "Bulk Edit" switches to text (`name=value` / `Name: Value` lines, `#` disables) and back without loss | unit tests + UI under Xvfb (typing, suggestions, paste, bulk round trip, dark mode, sent request checked on a local server) |
 | Path variables (`/orders/:id`): one input per `:name` in the Params tab, values may use `{{variables}}`, percent-encoded into the path; a missing value stops the request before any network activity; saved in the request file, imported from and exported to Postman (`url.variable`), filled in by copy as cURL | unit tests + UI (send, save, restart, clipboard) |
 | JSON / XML / Text / Form URL-encoded body | tests + UI (JSON) |
 | Bearer, Basic, API key (header or query) auth | unit tests + engine test + UI (Bearer) |
