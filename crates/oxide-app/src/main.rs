@@ -9,6 +9,8 @@ extern crate gpui_kit as gpui;
 mod auth_editor;
 mod dialogs;
 mod json_tree_view;
+mod kv_suggest;
+mod kv_table;
 mod large_text;
 mod request_panel;
 mod request_tab;
@@ -73,6 +75,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             bind_keys(cx);
+            kv_table::bind_keys(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
 
             let options = WindowOptions {

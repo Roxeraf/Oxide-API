@@ -22,6 +22,7 @@ use oxide_core::{Auth, Body, FormField, KeyValue, RequestSettings, RequestSpec};
 
 use crate::Services;
 use crate::auth_editor::{AuthEdited, AuthEditor, VarsFn};
+use crate::kv_table::{KvEdited, KvKind, KvTable};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -95,9 +96,12 @@ pub struct RequestPanel {
     /// Values of path variables no longer in the URL, restored if the name
     /// comes back while editing (not saved).
     path_stash: HashMap<String, String>,
-    params: Entity<EditorState>,
-    headers: Entity<EditorState>,
+    params: Entity<KvTable>,
+    headers: Entity<KvTable>,
     body_mode: BodyMode,
+    /// Fields for `Form` and `Multipart` bodies.
+    form: Entity<KvTable>,
+    multipart: Entity<KvTable>,
     body: Entity<EditorState>,
     /// Path of the file sent as the body in `Binary` mode.
     body_file: Entity<InputState>,
@@ -131,16 +135,36 @@ pub struct RequestParts {
 impl RequestPanel {
     pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let headers = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("plaintext")
-                .placeholder(
-                    "Accept: application/json\n# X-Disabled: lines starting with # are skipped",
-                )
+            KvTable::new(
+                KvKind::Header,
+                "Ctrl+Space suggests names and values; type {{ for variables.",
+                window,
+                cx,
+            )
         });
         let params = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("plaintext")
-                .placeholder("page=1\n# limit=50  (lines starting with # are skipped)")
+            KvTable::new(
+                KvKind::Query,
+                "Query parameters, appended to the URL's own query.",
+                window,
+                cx,
+            )
+        });
+        let form = cx.new(|cx| {
+            KvTable::new(
+                KvKind::Form,
+                "Sent as application/x-www-form-urlencoded.",
+                window,
+                cx,
+            )
+        });
+        let multipart = cx.new(|cx| {
+            KvTable::new(
+                KvKind::Multipart,
+                "Sent as multipart/form-data. Switch a field to File to send a file.",
+                window,
+                cx,
+            )
         });
         let body = cx.new(|cx| EditorState::new(window, cx).language("json"));
         let description = cx.new(|cx| {
@@ -157,7 +181,10 @@ impl RequestPanel {
         let mut subscriptions = vec![cx.subscribe(&auth, |this, _, _: &AuthEdited, cx| {
             this.changed(cx);
         })];
-        for e in [&params, &headers, &body, &description] {
+        for t in [&params, &headers, &form, &multipart] {
+            subscriptions.push(cx.subscribe(t, |_, _, _: &KvEdited, cx| cx.emit(Edited)));
+        }
+        for e in [&body, &description] {
             subscriptions.push(cx.subscribe(e, |_, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.emit(Edited);
@@ -179,6 +206,8 @@ impl RequestPanel {
             params,
             headers,
             body_mode: BodyMode::None,
+            form,
+            multipart,
             body,
             body_file,
             auth,
@@ -194,6 +223,9 @@ impl RequestPanel {
     }
 
     pub fn set_vars(&mut self, vars: VarsFn, cx: &mut Context<Self>) {
+        for t in [&self.params, &self.headers, &self.form, &self.multipart] {
+            t.update(cx, |t, _| t.set_vars(vars.clone()));
+        }
         self.auth.update(cx, |a, _| a.set_vars(vars));
     }
 
@@ -215,11 +247,8 @@ impl RequestPanel {
         let set = |e: &Entity<InputState>, v: &str, window: &mut Window, cx: &mut Context<Self>| {
             e.update(cx, |s, cx| s.set_value(v.to_string(), window, cx));
         };
-        let set_editor =
-            |e: &Entity<EditorState>, v: String, window: &mut Window, cx: &mut Context<Self>| {
-                e.update(cx, |s, cx| s.set_value(v, window, cx));
-            };
-        set_editor(&self.params, kv_lines(&spec.query, "="), window, cx);
+        self.params
+            .update(cx, |t, cx| t.load_kv(&spec.query, window, cx));
         self.path_vars.clear();
         self.path_stash = spec
             .path_vars
@@ -227,16 +256,28 @@ impl RequestPanel {
             .map(|kv| (kv.name.clone(), kv.value.clone()))
             .collect();
         self.sync_path_vars(&spec.url, window, cx);
-        set_editor(&self.headers, kv_lines(&spec.headers, ": "), window, cx);
+        self.headers
+            .update(cx, |t, cx| t.load_kv(&spec.headers, window, cx));
         let (mode, text) = match &spec.body {
             Body::None => (BodyMode::None, String::new()),
             Body::Json(t) => (BodyMode::Json, t.clone()),
             Body::Xml(t) => (BodyMode::Xml, t.clone()),
             Body::Text(t) => (BodyMode::Text, t.clone()),
-            Body::FormUrlEncoded(kv) => (BodyMode::Form, kv_lines(kv, "=")),
-            Body::Multipart(fields) => (BodyMode::Multipart, form_lines(fields)),
+            Body::FormUrlEncoded(_) => (BodyMode::Form, String::new()),
+            Body::Multipart(_) => (BodyMode::Multipart, String::new()),
             Body::Binary(_) => (BodyMode::Binary, String::new()),
         };
+        let form: &[KeyValue] = match &spec.body {
+            Body::FormUrlEncoded(kv) => kv,
+            _ => &[],
+        };
+        self.form.update(cx, |t, cx| t.load_kv(form, window, cx));
+        let fields: &[FormField] = match &spec.body {
+            Body::Multipart(f) => f,
+            _ => &[],
+        };
+        self.multipart
+            .update(cx, |t, cx| t.load_form(fields, window, cx));
         let file = match &spec.body {
             Body::Binary(path) => path.clone(),
             _ => String::new(),
@@ -324,17 +365,16 @@ impl RequestPanel {
 
     /// Collects the panel's fields, validating what can be validated locally.
     pub fn parts(&self, cx: &App) -> Result<RequestParts, String> {
-        let query = parse_kv_lines(&self.params.read(cx).value(), "Parameter")?;
-        let headers = oxide_core::model::parse_header_lines(&self.headers.read(cx).value())
-            .map_err(|e| e.to_string())?;
+        let query = self.params.read(cx).kv(cx)?;
+        let headers = self.headers.read(cx).kv(cx)?;
         let text = self.body.read(cx).value().to_string();
         let body = match self.body_mode {
             BodyMode::None => Body::None,
             BodyMode::Json => Body::Json(text),
             BodyMode::Xml => Body::Xml(text),
             BodyMode::Text => Body::Text(text),
-            BodyMode::Form => Body::FormUrlEncoded(parse_kv_lines(&text, "Form")?),
-            BodyMode::Multipart => Body::Multipart(parse_form_lines(&text)?),
+            BodyMode::Form => Body::FormUrlEncoded(self.form.read(cx).kv(cx)?),
+            BodyMode::Multipart => Body::Multipart(self.multipart.read(cx).form(cx)?),
             BodyMode::Binary => Body::Binary(self.body_file.read(cx).value().trim().to_string()),
         };
         let val = |e: &Entity<InputState>| e.read(cx).value().to_string();
@@ -367,34 +407,36 @@ impl RequestPanel {
         })
     }
 
-    fn set_body_mode(&mut self, mode: BodyMode, cx: &mut Context<Self>) {
+    fn set_body_mode(&mut self, mode: BodyMode, window: &mut Window, cx: &mut Context<Self>) {
+        // Switching between the two form encodings keeps the fields.
+        let (from, to) = match (self.body_mode, mode) {
+            (BodyMode::Form, BodyMode::Multipart) => (&self.form, &self.multipart),
+            (BodyMode::Multipart, BodyMode::Form) => (&self.multipart, &self.form),
+            _ => (&self.form, &self.form),
+        };
+        if from != to
+            && to.read(cx).is_empty(cx)
+            && let Ok(entries) = from.read(cx).entries(cx)
+        {
+            let entries: Vec<_> = entries
+                .into_iter()
+                .map(|mut e| {
+                    if mode == BodyMode::Form {
+                        e.file = false;
+                    }
+                    e
+                })
+                .collect();
+            to.clone().update(cx, |t, cx| t.load(&entries, window, cx));
+        }
         self.body_mode = mode;
         self.body
             .update(cx, |e, cx| e.set_highlighter(mode.language(), cx));
         self.changed(cx);
     }
 
-    fn render_lines(editor: &Entity<EditorState>, hint: &'static str, cx: &App) -> AnyElement {
-        v_flex()
-            .size_full()
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(hint),
-            )
-            .child(div().flex_1().min_h_0().child(Editor::new(editor).h_full()))
-            .into_any_element()
-    }
-
     fn render_params(&self, cx: &mut Context<Self>) -> AnyElement {
-        let lines = Self::render_lines(
-            &self.params,
-            "Query parameters, one per line: name=value. Appended to the URL's own query.",
-            cx,
-        );
+        let lines = self.params.clone().into_any_element();
         if self.path_vars.is_empty() {
             return lines;
         }
@@ -450,8 +492,8 @@ impl RequestPanel {
                                 .unwrap_or(0),
                         )
                         .children(BodyMode::ALL.iter().map(|m| Tab::new().label(m.label())))
-                        .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                            this.set_body_mode(BodyMode::ALL[*ix], cx);
+                        .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                            this.set_body_mode(BodyMode::ALL[*ix], window, cx);
                         })),
                 ),
             )
@@ -483,23 +525,15 @@ impl RequestPanel {
                          extension unless set in Headers.",
                     ))
                     .into_any_element(),
-                BodyMode::Form | BodyMode::Multipart => v_flex()
+                BodyMode::Form => div()
                     .flex_1()
                     .min_h_0()
-                    .child(div().px_3().text_xs().text_color(muted).child(
-                        if self.body_mode == BodyMode::Multipart {
-                            "One field per line: name=value, or name=@/path/to/file for a file. \
-                             Start a text value with \\@ to send a literal @."
-                        } else {
-                            "One field per line: name=value."
-                        },
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .child(Editor::new(&self.body).h_full()),
-                    )
+                    .child(self.form.clone())
+                    .into_any_element(),
+                BodyMode::Multipart => div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.multipart.clone())
                     .into_any_element(),
                 _ => div()
                     .flex_1()
@@ -663,90 +697,13 @@ impl RequestPanel {
     }
 }
 
-/// `name=value` lines; empty lines are skipped, `#` lines are disabled entries.
-fn parse_kv_lines(text: &str, what: &str) -> Result<Vec<KeyValue>, String> {
-    let mut out = Vec::new();
-    for (ix, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let (enabled, rest) = match trimmed.strip_prefix('#') {
-            Some(rest) => (false, rest.trim_start()),
-            None => (true, trimmed),
-        };
-        let Some((n, v)) = rest.split_once('=') else {
-            if !enabled {
-                continue; // a plain comment
-            }
-            return Err(format!("{what} line {}: expected name=value", ix + 1));
-        };
-        let mut kv = KeyValue::new(n.trim(), v.trim());
-        kv.enabled = enabled;
-        out.push(kv);
-    }
-    Ok(out)
-}
-
-/// Multipart lines: `name=value`, `name=@path` for files, `name=\@text` for a literal `@`.
-fn parse_form_lines(text: &str) -> Result<Vec<FormField>, String> {
-    Ok(parse_kv_lines(text, "Multipart")?
-        .into_iter()
-        .map(|kv| {
-            let mut f = if let Some(path) = kv.value.strip_prefix('@') {
-                FormField::file(kv.name, path.trim())
-            } else if let Some(rest) = kv.value.strip_prefix("\\@") {
-                FormField::text(kv.name, format!("@{rest}"))
-            } else {
-                FormField::text(kv.name, kv.value)
-            };
-            f.enabled = kv.enabled;
-            f
-        })
-        .collect())
-}
-
-fn form_lines(fields: &[FormField]) -> String {
-    let list: Vec<KeyValue> = fields
-        .iter()
-        .map(|f| KeyValue {
-            name: f.name.clone(),
-            value: if f.file {
-                format!("@{}", f.value)
-            } else if f.value.starts_with('@') {
-                format!("\\{}", f.value)
-            } else {
-                f.value.clone()
-            },
-            enabled: f.enabled,
-        })
-        .collect();
-    kv_lines(&list, "=")
-}
-
-fn kv_lines(list: &[KeyValue], sep: &str) -> String {
-    let mut out = String::new();
-    for kv in list {
-        if !kv.enabled {
-            out.push_str("# ");
-        }
-        out.push_str(&kv.name);
-        out.push_str(sep);
-        out.push_str(&kv.value);
-        out.push('\n');
-    }
-    out
-}
-
 impl Render for RequestPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
         let tab_ix = self.section as usize;
         let content = match self.section {
             Section::Params => self.render_params(cx),
-            Section::Headers => {
-                Self::render_lines(&self.headers, "One header per line: Name: value", cx)
-            }
+            Section::Headers => self.headers.clone().into_any_element(),
             Section::Body => self.render_body(cx),
             Section::Auth => self.auth.clone().into_any_element(),
             Section::Settings => self.render_settings(cx),
@@ -805,48 +762,5 @@ impl Render for RequestPanel {
                     ),
             )
             .child(div().flex_1().min_h_0().child(content))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    // The Kit glob re-exports GPUI's `test` attribute; use the standard one.
-    use core::prelude::v1::test;
-
-    #[test]
-    fn form_lines_round_trip() {
-        let fields = vec![
-            FormField::text("note", "hi"),
-            FormField::file("image", "/tmp/a b.png"),
-            FormField::text("at", "@home"),
-        ];
-        assert_eq!(
-            form_lines(&fields),
-            "note=hi\nimage=@/tmp/a b.png\nat=\\@home\n"
-        );
-        assert_eq!(parse_form_lines(&form_lines(&fields)).unwrap(), fields);
-    }
-
-    #[test]
-    fn kv_line_round_trip() {
-        let kv = parse_kv_lines(
-            "a=1\n\n b = two words \n# off=x\n# just a comment\nc=",
-            "Form",
-        )
-        .unwrap();
-        let mut off = KeyValue::new("off", "x");
-        off.enabled = false;
-        assert_eq!(
-            kv,
-            vec![
-                KeyValue::new("a", "1"),
-                KeyValue::new("b", "two words"),
-                off,
-                KeyValue::new("c", "")
-            ]
-        );
-        assert_eq!(parse_kv_lines(&kv_lines(&kv, "="), "Form").unwrap(), kv);
-        assert!(parse_kv_lines("novalue", "Form").is_err());
     }
 }
