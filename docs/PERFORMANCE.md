@@ -8,9 +8,9 @@ promise for other machines.
 
 | Metric | Target | Status (2026-12-15) |
 |---|---|---|
-| Cold start | < 500 ms | ✅ ~105 ms to first frame (Linux, see below) |
-| Idle RAM | < 60 MB | ❌/unverified: 168 MB RSS here, ~75 MB of it the software Vulkan driver (see below); not measured on real GPUs |
-| Install size | < 30 MB | ❌ 49 MB (release), 42 MB (`dist`, fat LTO), 17 MB gzip |
+| Cold start | < 500 ms | ✅ ~160 ms to first frame (Linux, see below) |
+| Idle RAM | < 60 MB | ❌/unverified: ~195 MB RSS here, ~75 MB of it the software Vulkan driver (see below); not measured on real GPUs |
+| Install size | < 30 MB | ❌ 54 MB (release); Phase 1 was 49 MB release, 42 MB `dist`, 17 MB gzip |
 | Large responses | 100 MB without blocking UI | ✅ 96 MB JSON shown; UI-thread work 26 ms |
 | Request overhead | minimal | ✅ indistinguishable from plain reqwest (p50 65 µs vs 69 µs) |
 
@@ -26,14 +26,29 @@ and likely frame times. **macOS and Windows have not been measured.**
 
 ## Results
 
-### Startup (`scripts/bench-startup.sh 10`)
+### Startup (`scripts/bench-startup.sh 15`)
 
-In-process time from `main` to the first presented frame, 10 runs (sorted):
-101 102 104 104 104 104 105 105 107 116 ms.
-Process wall time including window teardown and exit: 143–173 ms.
-Warm file cache; a true cold start after reboot was not measured.
+In-process time from `main` to the first presented frame, warm file cache; a
+true cold start after reboot was not measured. Phase 1 and Phase 2 builds were
+measured back to back on the same VM and display (Phase 2 with an empty data dir;
+loading collections, environments, history and the credential store happens on a
+background thread after the first frame):
+
+| Build | First frame, 15 runs (median, range) | Wall time incl. exit | Binary |
+|---|---|---|---|
+| Phase 1 (`16f8c8c`) | 158 ms (136–182) | 202–251 ms | 49 MB |
+| Phase 2 (`8fbf881`) | 160 ms (144–224) | 205–306 ms | 54 MB |
+
+The same Phase 1 binary measured ~105 ms on an earlier day on this VM type, so
+absolute numbers vary between VM runs by ~50%; compare builds only within one run.
+With the sample library (2 collections, 1 environment, history) the Phase 2 median
+was 169 ms. The +5 MB binary size comes from bundled SQLite and the
+credential-store client (`keyring` via D-Bus).
 
 ### Idle memory (3 s after start, empty window)
+
+Phase 1 measurement; in the back-to-back run above, Phase 1 had 190 MB RSS /
+52 MB PSS anonymous and Phase 2 195 MB / 54 MB.
 
 | Measure | Value |
 |---|---|
@@ -89,7 +104,8 @@ no measurable cost at this resolution.
 
 ## Not yet measured
 
-Collection loading and search (features do not exist yet), JSON tree rendering,
+Loading and filtering large collections (thousands of requests), history with
+1000 entries, JSON tree rendering,
 true cold start, macOS/Windows, real GPUs, memory with many open tabs.
 
 ## Size levers (not yet applied)
