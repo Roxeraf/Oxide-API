@@ -243,6 +243,10 @@ async fn timeout_while_waiting_for_response() {
         .unwrap_err();
     assert_eq!(err.kind, FailureKind::Timeout);
     assert_eq!(err.phase, Phase::Response);
+    assert!(
+        err.connect.is_some(),
+        "connection was established before the timeout"
+    );
     assert!(t.elapsed() < Duration::from_secs(2));
 }
 
@@ -492,6 +496,7 @@ async fn https_to_plain_http_port() {
         .unwrap_err();
     assert_eq!(err.phase, Phase::Tls, "{err:?}");
     assert_eq!(err.kind, FailureKind::TlsNotTlsServer, "{err:?}");
+    assert!(err.dns.is_some(), "DNS for localhost was measured");
 }
 
 #[tokio::test]

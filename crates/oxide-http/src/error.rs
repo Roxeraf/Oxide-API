@@ -79,6 +79,10 @@ pub struct HttpError {
     pub hints: Vec<String>,
     /// The raw error chain, outermost first, for the "technical details" view.
     pub chain: Vec<String>,
+    /// DNS lookup time measured before the failure, if a lookup happened.
+    pub dns: Option<std::time::Duration>,
+    /// Connection setup time measured before the failure, if it completed.
+    pub connect: Option<std::time::Duration>,
 }
 
 impl fmt::Display for HttpError {
@@ -98,6 +102,8 @@ impl HttpError {
             explanation: String::new(),
             hints: Vec::new(),
             chain: Vec::new(),
+            dns: None,
+            connect: None,
         }
     }
 
@@ -109,6 +115,14 @@ impl HttpError {
     fn hint(mut self, text: impl Into<String>) -> Self {
         self.hints.push(text.into());
         self
+    }
+
+    /// An unexpected internal failure (e.g. a worker task panicked).
+    pub fn from_internal(detail: String) -> Self {
+        let mut e =
+            Self::new(FailureKind::Other, Phase::Send, "Internal error").explain(detail.clone());
+        e.chain.push(detail);
+        e
     }
 
     pub(crate) fn cancelled() -> Self {
@@ -189,6 +203,8 @@ pub(crate) fn classify(err: &reqwest::Error, observed: &Observed, host: &str) ->
     let mut chain_text = texts;
     chain_text.dedup();
     out.chain = chain_text;
+    out.dns = observed.dns.filter(|_| !observed.dns_failed);
+    out.connect = observed.connect.filter(|_| !observed.connect_failed);
     out
 }
 

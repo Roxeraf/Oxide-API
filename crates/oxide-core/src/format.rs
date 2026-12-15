@@ -96,8 +96,54 @@ pub fn validate_json(body: &[u8]) -> Result<(), String> {
 /// The input is assumed to be valid JSON (see [`validate_json`]); on invalid
 /// input the output is still well defined but may not be valid JSON.
 /// Non-UTF-8 sequences are replaced with U+FFFD.
+///
+/// Runs two passes: the first computes the exact output size so the second
+/// allocates once (no reallocation peaks for 100 MB inputs).
 pub fn pretty_json(body: &[u8]) -> String {
-    let mut out: Vec<u8> = Vec::with_capacity(body.len() + body.len() / 4);
+    let mut counter = Counter(0);
+    pretty_into(body, &mut counter);
+    let mut out = Vec::with_capacity(counter.0);
+    pretty_into(body, &mut out);
+    match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
+}
+
+trait Sink {
+    fn byte(&mut self, b: u8);
+    fn bytes(&mut self, b: &[u8]);
+    fn newline(&mut self, depth: usize);
+}
+
+struct Counter(usize);
+
+impl Sink for Counter {
+    fn byte(&mut self, _: u8) {
+        self.0 += 1;
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.0 += b.len();
+    }
+    fn newline(&mut self, depth: usize) {
+        self.0 += 1 + depth * 2;
+    }
+}
+
+impl Sink for Vec<u8> {
+    fn byte(&mut self, b: u8) {
+        self.push(b);
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.extend_from_slice(b);
+    }
+    fn newline(&mut self, depth: usize) {
+        self.push(b'\n');
+        self.resize(self.len() + depth * 2, b' ');
+    }
+}
+
+fn pretty_into<S: Sink>(body: &[u8], out: &mut S) {
     let mut depth: usize = 0;
     let mut in_string = false;
     let mut escaped = false;
@@ -105,14 +151,22 @@ pub fn pretty_json(body: &[u8]) -> String {
     // container is non-empty, so `{}` and `[]` stay compact.
     let mut pending_open = false;
 
-    fn newline(out: &mut Vec<u8>, depth: usize) {
-        out.push(b'\n');
-        out.resize(out.len() + depth * 2, b' ');
-    }
-
-    for &b in body {
+    let mut i = 0;
+    while i < body.len() {
+        let b = body[i];
+        i += 1;
         if in_string {
-            out.push(b);
+            // Copy the run of plain string bytes in one go.
+            let run_end = body[i - 1..]
+                .iter()
+                .position(|c| *c == b'"' || *c == b'\\')
+                .map_or(body.len(), |p| i - 1 + p);
+            if run_end > i - 1 && !escaped {
+                out.bytes(&body[i - 1..run_end]);
+                i = run_end;
+                continue;
+            }
+            out.byte(b);
             if escaped {
                 escaped = false;
             } else if b == b'\\' {
@@ -128,39 +182,35 @@ pub fn pretty_json(body: &[u8]) -> String {
         if pending_open {
             pending_open = false;
             if b != b'}' && b != b']' {
-                newline(&mut out, depth);
+                out.newline(depth);
             } else {
                 depth = depth.saturating_sub(1);
-                out.push(b);
+                out.byte(b);
                 continue;
             }
         }
         match b {
             b'"' => {
                 in_string = true;
-                out.push(b);
+                out.byte(b);
             }
             b'{' | b'[' => {
-                out.push(b);
+                out.byte(b);
                 depth += 1;
                 pending_open = true;
             }
             b'}' | b']' => {
                 depth = depth.saturating_sub(1);
-                newline(&mut out, depth);
-                out.push(b);
+                out.newline(depth);
+                out.byte(b);
             }
             b',' => {
-                out.push(b);
-                newline(&mut out, depth);
+                out.byte(b);
+                out.newline(depth);
             }
-            b':' => out.extend_from_slice(b": "),
-            _ => out.push(b),
+            b':' => out.bytes(b": "),
+            _ => out.byte(b),
         }
-    }
-    match String::from_utf8(out) {
-        Ok(s) => s,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
     }
 }
 

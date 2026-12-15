@@ -1,5 +1,21 @@
 [package]
 name = "oxide-app"
+description = "Oxide API desktop application"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "oxide-api"
+path = "src/main.rs"
+
+[dependencies]
+oxide-core.workspace = true
+oxide-http = { path = "../oxide-http" }
+gpui-kit = { version = "1.0.0", features = ["tree-sitter", "tree-sitter-html"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+futures-channel = "0.3"
+url.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }

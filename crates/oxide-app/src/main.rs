@@ -1,1 +1,125 @@
-fn main() {}
+//! Oxide API desktop application.
+
+// `HttpError` is large by design (hints, error chain); it only travels on the failure path.
+#![allow(clippy::result_large_err)]
+
+// gpui's derive macros refer to `gpui::...`; route them through the Kit.
+extern crate gpui_kit as gpui;
+
+mod large_text;
+mod request_panel;
+mod response_panel;
+mod style;
+mod workspace;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui_kit::*;
+
+actions!(
+    oxide,
+    [SendRequest, CancelRequest, ToggleTheme, FocusUrl, Quit]
+);
+
+/// Process-wide services handed to views. No globals beyond this.
+#[derive(Clone)]
+pub struct Services {
+    pub runtime: tokio::runtime::Handle,
+    pub engine: Arc<oxide_http::HttpEngine>,
+}
+
+fn main() {
+    let started = Instant::now();
+    init_logging();
+
+    // Network I/O runs on a small dedicated tokio runtime; the UI thread only
+    // receives finished results. Two workers are plenty for an API client.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("oxide-net")
+        .enable_all()
+        .build()
+        .expect("failed to start network runtime");
+    let services = Services {
+        runtime: runtime.handle().clone(),
+        engine: Arc::new(oxide_http::HttpEngine::new(
+            oxide_http::EngineConfig::default(),
+        )),
+    };
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            bind_keys(cx);
+            cx.on_action(|_: &Quit, cx| cx.quit());
+
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(800.)), cx)),
+                window_min_size: Some(size(px(720.), px(480.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Oxide API".into()),
+                    ..Default::default()
+                }),
+                app_id: Some("dev.oxide.api".into()),
+                ..Default::default()
+            };
+            let services = services.clone();
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                style::apply_system_theme(window, cx);
+                let view = cx.new(|cx| workspace::Workspace::new(services, window, cx));
+                // Startup measurement hook for benchmarks (see docs/PERFORMANCE.md).
+                if std::env::var_os("OXIDE_STARTUP_PROBE").is_some() {
+                    let t = started.elapsed();
+                    window.on_next_frame(move |_, cx| {
+                        eprintln!(
+                            "oxide-startup: window_created_ms={} first_frame_ms={}",
+                            t.as_millis(),
+                            started.elapsed().as_millis()
+                        );
+                        if std::env::var_os("OXIDE_STARTUP_EXIT").is_some() {
+                            cx.quit();
+                        }
+                    });
+                }
+                view
+            })
+            .detach_and_log_err(cx);
+        });
+    drop(runtime);
+}
+
+fn bind_keys(cx: &mut App) {
+    let send = if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    };
+    let url = if cfg!(target_os = "macos") {
+        "cmd-l"
+    } else {
+        "ctrl-l"
+    };
+    let quit = if cfg!(target_os = "macos") {
+        "cmd-q"
+    } else {
+        "ctrl-q"
+    };
+    cx.bind_keys([
+        KeyBinding::new(send, SendRequest, None),
+        KeyBinding::new("escape", CancelRequest, Some("Workspace")),
+        KeyBinding::new(url, FocusUrl, None),
+        KeyBinding::new(quit, Quit, None),
+    ]);
+}
+
+fn init_logging() {
+    use tracing_subscriber::EnvFilter;
+    // Logs never contain request headers or bodies; see docs/ARCHITECTURE.md.
+    let filter = EnvFilter::try_from_env("OXIDE_LOG").unwrap_or_else(|_| EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+}

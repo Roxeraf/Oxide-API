@@ -5,6 +5,7 @@
 pub mod format;
 pub mod model;
 pub mod resolve;
+pub mod text_index;
 pub mod vars;
 
 pub use model::{ApiKeyLocation, Auth, Body, KeyValue, Method, RequestSettings, RequestSpec};

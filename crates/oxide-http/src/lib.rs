@@ -4,6 +4,10 @@
 //!
 //! The engine is UI-independent and runs on any tokio runtime.
 
+// `HttpError` is deliberately rich (explanation, hints, error chain) and only
+// produced on the failure path, so its size does not matter.
+#![allow(clippy::result_large_err)]
+
 mod engine;
 mod error;
 mod probe;

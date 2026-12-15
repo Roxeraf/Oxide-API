@@ -172,74 +172,79 @@ impl HttpEngine {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(e)) => return Err(classify(&e, &recorder.snapshot(), &host)),
                 Err(_) => {
-                    let phase = pending_phase(&recorder.snapshot());
-                    return Err(HttpError::timeout(phase, req.settings.timeout));
+                    let observed = recorder.snapshot();
+                    let mut err =
+                        HttpError::timeout(pending_phase(&observed), req.settings.timeout);
+                    err.dns = observed.dns.filter(|_| !observed.dns_failed);
+                    err.connect = observed.connect.filter(|_| !observed.connect_failed);
+                    return Err(err);
                 }
             };
             let headers_at = Instant::now();
             let observed = recorder.snapshot();
 
             let status = resp.status();
-            if req.settings.follow_redirects && status.is_redirection() {
-                if let Some(location) = resp.headers().get(reqwest::header::LOCATION) {
-                    let location = String::from_utf8_lossy(location.as_bytes()).into_owned();
-                    let next = url.join(&location).map_err(|e| {
-                        HttpError::new(
-                            FailureKind::InvalidRedirect,
-                            Phase::Response,
-                            "Invalid redirect",
-                        )
-                        .with_chain(format!("Location {location:?}: {e}"))
-                    })?;
-                    if !matches!(next.scheme(), "http" | "https") {
-                        return Err(HttpError::new(
-                            FailureKind::InvalidRedirect,
-                            Phase::Response,
-                            "Redirect to unsupported scheme",
-                        )
-                        .with_chain(format!("Location: {location}")));
-                    }
-                    redirects.push(RedirectHop {
-                        status: status.as_u16(),
-                        method: method.to_string(),
-                        from: if req.url_sensitive {
-                            redact(&url)
-                        } else {
-                            url.to_string()
-                        },
-                        location: next.to_string(),
-                    });
-                    if redirects.len() as u32 > req.settings.max_redirects {
-                        return Err(HttpError::new(
-                            FailureKind::TooManyRedirects,
-                            Phase::Response,
-                            "Too many redirects",
-                        )
-                        .with_chain(format!(
-                            "Stopped after {} redirects (limit {}).",
-                            redirects.len(),
-                            req.settings.max_redirects
-                        )));
-                    }
-                    // RFC 9110 §15.4: 303 always, and 301/302 for POST, switch to GET without body.
-                    let code = status.as_u16();
-                    if code == 303 || (matches!(code, 301 | 302) && method == Method::Post) {
-                        if method != Method::Head {
-                            method = Method::Get;
-                        }
-                        body = ResolvedBody::None;
-                        headers.retain(|h| {
-                            !h.name.eq_ignore_ascii_case("content-type")
-                                && !h.name.eq_ignore_ascii_case("content-length")
-                        });
-                    }
-                    // Never forward credentials to a different origin.
-                    if next.origin() != url.origin() {
-                        headers.retain(|h| !h.sensitive);
-                    }
-                    url = next;
-                    continue;
+            if req.settings.follow_redirects
+                && status.is_redirection()
+                && let Some(location) = resp.headers().get(reqwest::header::LOCATION)
+            {
+                let location = String::from_utf8_lossy(location.as_bytes()).into_owned();
+                let next = url.join(&location).map_err(|e| {
+                    HttpError::new(
+                        FailureKind::InvalidRedirect,
+                        Phase::Response,
+                        "Invalid redirect",
+                    )
+                    .with_chain(format!("Location {location:?}: {e}"))
+                })?;
+                if !matches!(next.scheme(), "http" | "https") {
+                    return Err(HttpError::new(
+                        FailureKind::InvalidRedirect,
+                        Phase::Response,
+                        "Redirect to unsupported scheme",
+                    )
+                    .with_chain(format!("Location: {location}")));
                 }
+                redirects.push(RedirectHop {
+                    status: status.as_u16(),
+                    method: method.to_string(),
+                    from: if req.url_sensitive {
+                        redact(&url)
+                    } else {
+                        url.to_string()
+                    },
+                    location: next.to_string(),
+                });
+                if redirects.len() as u32 > req.settings.max_redirects {
+                    return Err(HttpError::new(
+                        FailureKind::TooManyRedirects,
+                        Phase::Response,
+                        "Too many redirects",
+                    )
+                    .with_chain(format!(
+                        "Stopped after {} redirects (limit {}).",
+                        redirects.len(),
+                        req.settings.max_redirects
+                    )));
+                }
+                // RFC 9110 §15.4: 303 always, and 301/302 for POST, switch to GET without body.
+                let code = status.as_u16();
+                if code == 303 || (matches!(code, 301 | 302) && method == Method::Post) {
+                    if method != Method::Head {
+                        method = Method::Get;
+                    }
+                    body = ResolvedBody::None;
+                    headers.retain(|h| {
+                        !h.name.eq_ignore_ascii_case("content-type")
+                            && !h.name.eq_ignore_ascii_case("content-length")
+                    });
+                }
+                // Never forward credentials to a different origin.
+                if next.origin() != url.origin() {
+                    headers.retain(|h| !h.sensitive);
+                }
+                url = next;
+                continue;
             }
 
             let version = format!("{:?}", resp.version());
