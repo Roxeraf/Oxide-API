@@ -444,7 +444,13 @@ pub fn export(spec: &RequestSpec) -> String {
         parts.push(format!("-X {}", sh_quote(spec.method.as_str())));
     }
 
-    let mut url = spec.url.clone();
+    // Path variables with a value are filled in; others stay as `:name`.
+    let mut url = crate::resolve::replace_path_variables(&spec.url, |name| {
+        spec.path_vars
+            .iter()
+            .find(|kv| kv.name == name && !kv.value.is_empty())
+            .map(|kv| kv.value.clone())
+    });
     let mut query: Vec<(String, String)> = spec
         .query
         .iter()
@@ -655,6 +661,13 @@ mod tests {
         spec.body = Body::Json(r#"{"status":"done"}"#.into());
         spec.settings.follow_redirects = false;
         let cmd = export(&spec);
+        let mut with_path = RequestSpec::new(Method::Get, "{{base_url}}/orders/:id/:part");
+        with_path.path_vars = vec![KeyValue::new("id", "{{order_id}}")];
+        assert!(
+            export(&with_path).contains("'{{base_url}}/orders/{{order_id}}/:part'"),
+            "{}",
+            export(&with_path)
+        );
         assert!(
             cmd.contains("-H 'Authorization: Bearer {{token}}'"),
             "{cmd}"

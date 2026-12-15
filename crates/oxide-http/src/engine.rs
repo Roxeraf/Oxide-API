@@ -209,7 +209,7 @@ impl HttpEngine {
                     status: status.as_u16(),
                     method: method.to_string(),
                     from: if req.url_sensitive {
-                        redact(&url)
+                        oxide_core::resolve::redact_url(&url, req.path_sensitive)
                     } else {
                         url.to_string()
                     },
@@ -307,13 +307,6 @@ impl HttpError {
         self.chain.push(text);
         self
     }
-}
-
-fn redact(url: &Url) -> String {
-    let mut u = url.clone();
-    u.set_query(None);
-    let _ = u.set_password(None);
-    format!("{u}?<redacted>")
 }
 
 /// Which phase a request was in when it ran out of time.

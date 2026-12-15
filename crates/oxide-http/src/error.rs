@@ -137,6 +137,7 @@ impl HttpError {
             ResolveError::InvalidUrl { .. } => "Invalid URL",
             ResolveError::UnsupportedScheme(_) => "Unsupported URL scheme",
             ResolveError::InvalidHeader { .. } => "Invalid header",
+            ResolveError::MissingPathVariables(_) => "Path variables without a value",
         };
         let mut err = Self::new(FailureKind::InvalidRequest, Phase::UrlValidation, title)
             .explain(format!("{e}. No network connection was attempted."));
@@ -144,6 +145,9 @@ impl HttpError {
             err = err.hint(
                 "Define the variables in the active environment or select another environment.",
             );
+        }
+        if matches!(e, ResolveError::MissingPathVariables(_)) {
+            err = err.hint("Enter a value for each :name in the Params tab.");
         }
         err.chain = vec![e.to_string()];
         err

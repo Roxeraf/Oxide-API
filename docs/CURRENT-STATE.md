@@ -15,6 +15,7 @@ screenshots (and, for storage, by inspecting the files written).
 | App builds and opens a native window (Linux/X11, Vulkan) | run + screenshot |
 | Send GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS and custom methods | tests + UI |
 | Query parameters, headers (`name=value` / `Name: Value` lines, `#` disables) | unit tests + UI |
+| Path variables (`/orders/:id`): one input per `:name` in the Params tab, values may use `{{variables}}`, percent-encoded into the path; a missing value stops the request before any network activity; saved in the request file, imported from and exported to Postman (`url.variable`), filled in by copy as cURL | unit tests + UI (send, save, restart, clipboard) |
 | JSON / XML / Text / Form URL-encoded body | tests + UI (JSON) |
 | Bearer, Basic, API key (header or query) auth | unit tests + engine test + UI (Bearer) |
 | Status, reason, time, size; response headers; timing tab | UI |
@@ -42,6 +43,7 @@ screenshots (and, for storage, by inspecting the files written).
 | Environments: selector, editor (add/rename/delete environments and variables, secret flag, enable flag) | UI + files |
 | Collection variables, layered under the active environment | unit test + UI (`{{base_url}}` from env, `{{page_size}}` from collection) |
 | Secrets (auth values, sensitive headers/query params, secret variables) only in the OS credential store, never in files, history or logs | tests + UI with gnome-keyring; files and SQLite checked with grep/sqlite3 |
+| URLs shown in history and redirect chains are redacted when they carry a secret: the query, and also the path when the secret is in the host or path | unit tests |
 | Without a credential store: secrets are not saved and the user is told | test + UI |
 | History in SQLite: every send with status/error, time, size, environment; secrets stripped; large bodies dropped; 1000 entries / 30 days; filter; open entry in a tab; delete; clear | tests + UI |
 | Postman Collection v2.0/v2.1 import with a report of everything not imported (scripts are never imported or run) | tests + UI |
@@ -50,7 +52,7 @@ screenshots (and, for storage, by inspecting the files written).
 | Export collection (context menu) and environment (environment editor) in Postman format; credentials left empty and listed in an export report; asks before replacing a file | tests (incl. export → import round trip) + UI (exported, re-imported, files identical except ids) |
 | Postman request settings `strictSSL`, `followRedirects`, `maxRedirects` imported and exported; disabled query parameters kept as disabled | tests |
 
-Test suite: 82 tests (`cargo test --workspace`), clippy clean.
+Test suite: 86 tests (`cargo test --workspace`), clippy clean.
 
 ## Implemented but not fully tested
 
@@ -65,7 +67,7 @@ Test suite: 82 tests (`cargo test --workspace`), clippy clean.
 
 ## Missing (rest of Phase 2 and later)
 
-Multipart file fields, path variables (`:id`), global search across collections, settings screen,
+Multipart file fields, global search across collections, settings screen,
 opening a collection directory from a Git checkout, OAuth 2.0.
 
 ## Known limitations
@@ -107,5 +109,5 @@ Local test server: `cargo run --release -p oxide-http --example test_server` (po
 
 ## Next concrete step
 
-Verify on macOS (Apple Silicon) and Windows. Then: multipart file fields and
-path variables (`:id`).
+Verify on macOS (Apple Silicon) and Windows. Then: multipart file fields,
+global search across collections and history.

@@ -223,6 +223,10 @@ mod duration_ms {
 pub struct RequestSpec {
     pub method: Method,
     pub url: String,
+    /// Values for `:name` path variables in the URL (see
+    /// [`crate::resolve::path_variable_names`]). Names without `:`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_vars: Vec<KeyValue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub query: Vec<KeyValue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -240,6 +244,7 @@ impl RequestSpec {
         Self {
             method,
             url: url.into(),
+            path_vars: Vec::new(),
             query: Vec::new(),
             headers: Vec::new(),
             auth: Auth::None,

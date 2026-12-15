@@ -17,9 +17,10 @@ Done (see CURRENT-STATE for how each was verified):
 - ✅ Sidebar (collections tree, history, filter, context menus); settings remembered (environment, layout, theme)
 - ✅ Export collections and environments in Postman format (credentials left empty and reported); the native format is the collection folder itself
 - ✅ Response search (editor and large-response viewer), JSON tree view, XML formatting (quick-xml)
+- ✅ Path variables (`:id`)
 
 Open:
-1. Multipart file fields, path variables (`:id`)
+1. Multipart file fields
 2. Global search across collections and history; open a collection directory from a Git checkout
 3. Verify on macOS (Apple Silicon) and Windows
 

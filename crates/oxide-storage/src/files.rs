@@ -89,6 +89,8 @@ struct RequestFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     secrets: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    path_vars: Vec<KeyValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     query: Vec<KeyValue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     headers: Vec<KeyValue>,
@@ -313,6 +315,7 @@ impl FileStore {
         let mut spec = RequestSpec {
             method: file.method,
             url: file.url,
+            path_vars: file.path_vars,
             query: file.query,
             headers: file.headers,
             auth: file.auth,
@@ -489,6 +492,7 @@ impl FileStore {
             method: spec.method,
             url: spec.url,
             secrets: stored,
+            path_vars: spec.path_vars,
             query: spec.query,
             headers: spec.headers,
             auth: spec.auth,

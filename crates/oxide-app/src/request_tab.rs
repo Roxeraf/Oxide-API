@@ -104,11 +104,20 @@ impl RequestTab {
                     cx.notify();
                 },
             ),
-            cx.subscribe(&url, |this, _, ev: &InputEvent, cx| match ev {
-                InputEvent::PressEnter { .. } => cx.emit(TabEvent::Submit),
-                InputEvent::Change => this.mark_dirty(cx),
-                _ => {}
-            }),
+            cx.subscribe_in(
+                &url,
+                window,
+                |this, url, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::PressEnter { .. } => cx.emit(TabEvent::Submit),
+                    InputEvent::Change => {
+                        let text = url.read(cx).value().to_string();
+                        this.request
+                            .update(cx, |r, cx| r.sync_path_vars(&text, window, cx));
+                        this.mark_dirty(cx);
+                    }
+                    _ => {}
+                },
+            ),
             cx.subscribe(&custom_method, |this, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.mark_dirty(cx);
@@ -219,6 +228,7 @@ impl RequestTab {
         Ok(RequestSpec {
             method,
             url: self.url.read(cx).value().to_string(),
+            path_vars: parts.path_vars,
             query: parts.query,
             headers: parts.headers,
             auth: parts.auth,

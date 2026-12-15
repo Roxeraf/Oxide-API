@@ -258,9 +258,10 @@ fn convert_request(
         ctx.note(path, format!("invalid method {method_name:?}, using GET"));
         Method::Get
     });
-    let (url, query) = convert_url(req.get("url"), path, ctx);
+    let (url, query) = convert_url(req.get("url"));
     let mut spec = RequestSpec::new(method, url);
     spec.query = query;
+    spec.path_vars = convert_path_vars(req.get("url"), &spec.url);
 
     match req.get("header") {
         Some(Value::Array(hs)) => {
@@ -311,26 +312,12 @@ fn convert_request(
     spec
 }
 
-fn convert_url(url: Option<&Value>, path: &[String], ctx: &mut Ctx) -> (String, Vec<KeyValue>) {
+fn convert_url(url: Option<&Value>) -> (String, Vec<KeyValue>) {
     match url {
         None => (String::new(), Vec::new()),
         Some(Value::String(raw)) => (raw.clone(), Vec::new()),
         Some(obj) => {
             let raw = obj.get("raw").map(s).unwrap_or_default();
-            if let Some(vars) = obj
-                .get("variable")
-                .and_then(Value::as_array)
-                .filter(|v| !v.is_empty())
-            {
-                let names: Vec<String> = vars.iter().filter_map(|v| v.get("key").map(s)).collect();
-                ctx.note(
-                    path,
-                    format!(
-                        "path variables ({}) not supported; URL kept with :name placeholders",
-                        names.join(", ")
-                    ),
-                );
-            }
             // Keep the query in the URL text when there is a raw URL: it is
             // exactly what the user saw. Disabled params (not in the raw URL)
             // become disabled query entries.
@@ -383,6 +370,27 @@ fn convert_url(url: Option<&Value>, path: &[String], ctx: &mut Ctx) -> (String, 
             (format!("{protocol}://{host}{port}/{p}"), query)
         }
     }
+}
+
+/// Postman's `url.variable` list, limited to the `:name`s the URL contains.
+fn convert_path_vars(url: Option<&Value>, raw: &str) -> Vec<KeyValue> {
+    let names = crate::resolve::path_variable_names(raw);
+    let mut out = Vec::new();
+    for v in url
+        .and_then(|u| u.get("variable"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let name = v.get("key").map(s).unwrap_or_default();
+        if names.contains(&name) && !out.iter().any(|kv: &KeyValue| kv.name == name) {
+            out.push(KeyValue::new(
+                name,
+                v.get("value").map(s).unwrap_or_default(),
+            ));
+        }
+    }
+    out
 }
 
 fn kv_list_get(list: Option<&Value>, key: &str) -> String {
@@ -701,6 +709,21 @@ fn export_request(r: &SavedRequest, path: &[String], ctx: &mut Ctx) -> Value {
     if !query.is_empty() {
         url["query"] = Value::Array(kv_entries(&query, false));
     }
+    let path_vars: Vec<KeyValue> = crate::resolve::path_variable_names(&spec.url)
+        .into_iter()
+        .map(|name| {
+            let value = spec
+                .path_vars
+                .iter()
+                .find(|kv| kv.name == name)
+                .map(|kv| kv.value.clone())
+                .unwrap_or_default();
+            KeyValue::new(name, value)
+        })
+        .collect();
+    if !path_vars.is_empty() {
+        url["variable"] = Value::Array(kv_entries(&path_vars, false));
+    }
 
     let mut req = Map::new();
     req.insert("method".into(), Value::String(spec.method.as_str().into()));
@@ -901,7 +924,8 @@ mod tests {
         );
         assert!(has("Orders / Upload: auth type \"oauth2\""), "{text:#?}");
         assert!(has("Orders / Upload: file field \"file\""), "{text:#?}");
-        assert!(has("Orders / Upload: path variables (id)"), "{text:#?}");
+        assert!(!has("path variables"), "{text:#?}");
+        assert_eq!(upload.spec.path_vars, vec![KeyValue::new("id", "1")]);
         assert!(has("collection variable(s) imported;"), "{text:#?}");
     }
 
@@ -988,7 +1012,8 @@ mod tests {
         };
         create.body = Body::Json("{\"qty\": 1}".into());
         create.settings.timeout = std::time::Duration::from_secs(5);
-        let mut form = RequestSpec::new(Method::Custom("PURGE".into()), "https://x.test/f");
+        let mut form = RequestSpec::new(Method::Custom("PURGE".into()), "https://x.test/f/:fid");
+        form.path_vars = vec![KeyValue::new("fid", "7")];
         form.body = Body::FormUrlEncoded(vec![KeyValue::new("a", "1")]);
         form.auth = Auth::ApiKey {
             name: "key".into(),

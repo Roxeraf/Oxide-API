@@ -16,3 +16,4 @@ uuid = { version = "1", features = ["v4"] }
 quick-xml = "0.41"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case"] }
 memchr = "2"
+percent-encoding = "2"

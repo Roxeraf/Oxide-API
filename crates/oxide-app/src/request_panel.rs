@@ -1,6 +1,7 @@
 //! Request editor: query parameters, headers, body, auth and settings. The
 //! method and URL live in the tab's request bar.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui_kit::component::{
@@ -90,8 +91,20 @@ impl AuthMode {
     }
 }
 
+/// One `:name` from the URL with its value input.
+struct PathVar {
+    name: SharedString,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
 pub struct RequestPanel {
     section: Section,
+    /// In URL order; rebuilt when the set of `:name`s in the URL changes.
+    path_vars: Vec<PathVar>,
+    /// Values of path variables no longer in the URL, restored if the name
+    /// comes back while editing (not saved).
+    path_stash: HashMap<String, String>,
     params: Entity<EditorState>,
     headers: Entity<EditorState>,
     body_mode: BodyMode,
@@ -115,6 +128,7 @@ impl EventEmitter<Edited> for RequestPanel {}
 
 /// The parts of a request this panel owns.
 pub struct RequestParts {
+    pub path_vars: Vec<KeyValue>,
     pub query: Vec<KeyValue>,
     pub headers: Vec<KeyValue>,
     pub body: Body,
@@ -179,6 +193,8 @@ impl RequestPanel {
 
         Self {
             section: Section::Params,
+            path_vars: Vec::new(),
+            path_stash: HashMap::new(),
             params,
             headers,
             body_mode: BodyMode::None,
@@ -208,6 +224,13 @@ impl RequestPanel {
                 e.update(cx, |s, cx| s.set_value(v, window, cx));
             };
         set_editor(&self.params, kv_lines(&spec.query, "="), window, cx);
+        self.path_vars.clear();
+        self.path_stash = spec
+            .path_vars
+            .iter()
+            .map(|kv| (kv.name.clone(), kv.value.clone()))
+            .collect();
+        self.sync_path_vars(&spec.url, window, cx);
         set_editor(&self.headers, kv_lines(&spec.headers, ": "), window, cx);
         let (mode, text) = match &spec.body {
             Body::None => (BodyMode::None, String::new()),
@@ -254,7 +277,7 @@ impl RequestPanel {
         self.follow_redirects = spec.settings.follow_redirects;
         self.verify_tls = spec.settings.verify_tls;
         self.base_settings = spec.settings.clone();
-        self.section = if !spec.query.is_empty() {
+        self.section = if !spec.query.is_empty() || !self.path_vars.is_empty() {
             Section::Params
         } else if mode != BodyMode::None {
             Section::Body
@@ -265,6 +288,47 @@ impl RequestPanel {
         } else {
             Section::Params
         };
+        cx.notify();
+    }
+
+    /// Keeps one value input per `:name` in `url` (no `Edited` event: the URL
+    /// change that caused this already marks the request as edited).
+    pub fn sync_path_vars(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let names = oxide_core::resolve::path_variable_names(url);
+        if names
+            .iter()
+            .map(String::as_str)
+            .eq(self.path_vars.iter().map(|p| p.name.as_ref()))
+        {
+            return;
+        }
+        let mut old: Vec<PathVar> = std::mem::take(&mut self.path_vars);
+        for name in names {
+            if let Some(ix) = old.iter().position(|p| p.name.as_ref() == name) {
+                self.path_vars.push(old.remove(ix));
+                continue;
+            }
+            let value = self.path_stash.remove(&name).unwrap_or_default();
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Value or {{variable}}")
+                    .default_value(value)
+            });
+            let subscription = cx.subscribe(&input, |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.emit(Edited);
+                }
+            });
+            self.path_vars.push(PathVar {
+                name: name.into(),
+                input,
+                _subscription: subscription,
+            });
+        }
+        for gone in old {
+            let value = gone.input.read(cx).value().to_string();
+            self.path_stash.insert(gone.name.to_string(), value);
+        }
         cx.notify();
     }
 
@@ -319,7 +383,13 @@ impl RequestPanel {
             verify_tls: self.verify_tls,
             ..self.base_settings.clone()
         };
+        let path_vars = self
+            .path_vars
+            .iter()
+            .map(|p| KeyValue::new(p.name.to_string(), p.input.read(cx).value().to_string()))
+            .collect();
         Ok(RequestParts {
+            path_vars,
             query,
             headers,
             body,
@@ -347,6 +417,51 @@ impl RequestPanel {
                     .child(hint),
             )
             .child(div().flex_1().min_h_0().child(Editor::new(editor).h_full()))
+            .into_any_element()
+    }
+
+    fn render_params(&self, cx: &mut Context<Self>) -> AnyElement {
+        let lines = Self::render_lines(
+            &self.params,
+            "Query parameters, one per line: name=value. Appended to the URL's own query.",
+            cx,
+        );
+        if self.path_vars.is_empty() {
+            return lines;
+        }
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .size_full()
+            .child(
+                v_flex()
+                    .flex_none()
+                    .px_3()
+                    .pt_1()
+                    .pb_2()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div().text_xs().text_color(muted).child(
+                            "Path variables, filled into the URL's :name segments (encoded).",
+                        ),
+                    )
+                    .children(self.path_vars.iter().map(|p| {
+                        h_flex()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(px(110.))
+                                    .text_sm()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(format!(":{}", p.name)),
+                            )
+                            .child(div().w(px(360.)).child(Input::new(&p.input).small()))
+                    })),
+            )
+            .child(div().flex_1().min_h_0().child(lines))
             .into_any_element()
     }
 
@@ -540,11 +655,7 @@ impl Render for RequestPanel {
         let border = cx.theme().border;
         let tab_ix = self.section as usize;
         let content = match self.section {
-            Section::Params => Self::render_lines(
-                &self.params,
-                "Query parameters, one per line: name=value. Appended to the URL's own query.",
-                cx,
-            ),
+            Section::Params => self.render_params(cx),
             Section::Headers => {
                 Self::render_lines(&self.headers, "One header per line: Name: value", cx)
             }
