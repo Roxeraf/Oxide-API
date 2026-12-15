@@ -84,6 +84,8 @@ pub struct Workspace {
     pub(crate) sidebar_cursor: Option<usize>,
     sidebar_visible: bool,
     closed: Vec<ClosedTab>,
+    /// Tab under the mouse, which shows its close button.
+    hovered_tab: Option<usize>,
     /// Why secrets cannot be saved, if the OS credential store is unavailable.
     pub(crate) store_warning: Option<String>,
     loading: bool,
@@ -219,6 +221,7 @@ impl Workspace {
             sidebar_cursor: None,
             sidebar_visible: true,
             closed: Vec::new(),
+            hovered_tab: None,
             store_warning: None,
             loading: true,
             _subscriptions: subscriptions,
@@ -1128,11 +1131,17 @@ impl Workspace {
 
     fn render_tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let hovered = self.hovered_tab;
         let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
             let t = tab.read(cx);
             let method = t.method_label(cx);
             let active = ix == self.active;
             let color = style::method_color(&method, cx);
+            let label = tab_label(&t.name, &method, t.origin.is_some(), &t.url_text(cx));
+            // The close button shows on the active or hovered tab; otherwise an
+            // unsaved tab shows its dot in the same place, so nothing shifts.
+            let show_close = active || hovered == Some(ix);
+            let dirty = t.dirty;
             h_flex()
                 .id(("tab", ix))
                 .h_full()
@@ -1145,14 +1154,46 @@ impl Workspace {
                 .border_color(theme.border)
                 .text_xs()
                 .cursor_pointer()
+                .relative()
                 .when(active, |el| {
-                    el.bg(theme.background).text_color(theme.foreground)
+                    el.bg(theme.background)
+                        .text_color(theme.foreground)
+                        // Accent line on top marks the active tab.
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.))
+                                .bg(theme.primary),
+                        )
                 })
                 .when(!active, |el| {
                     el.text_color(theme.muted_foreground)
                         .hover(|s| s.bg(theme.secondary_hover))
                 })
+                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                    let next = if *over {
+                        Some(ix)
+                    } else if this.hovered_tab == Some(ix) {
+                        None
+                    } else {
+                        this.hovered_tab
+                    };
+                    if next != this.hovered_tab {
+                        this.hovered_tab = next;
+                        cx.notify();
+                    }
+                }))
                 .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_tab(ix, window, cx);
+                    }),
+                )
                 .child(
                     div()
                         .text_color(color)
@@ -1164,21 +1205,44 @@ impl Workspace {
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .child(t.name.clone()),
+                        .child(label),
                 )
-                .when(t.dirty, |el| {
-                    el.child(div().text_color(theme.warning).child("●"))
-                })
                 .child(
-                    Button::new(("close-tab", ix))
-                        .ghost()
-                        .xsmall()
-                        .label("×")
-                        .tooltip("Close tab")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close_tab(ix, window, cx);
-                        })),
+                    div()
+                        .w(px(20.))
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .map(|el| {
+                            if show_close {
+                                el.child(
+                                    Button::new(("close-tab", ix))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if dirty && hovered != Some(ix) {
+                                            "●"
+                                        } else {
+                                            "×"
+                                        })
+                                        .when(dirty && hovered != Some(ix), |b| {
+                                            b.text_color(theme.warning)
+                                        })
+                                        .tooltip(if cfg!(target_os = "macos") {
+                                            "Close tab (⌘W, middle-click)"
+                                        } else {
+                                            "Close tab (Ctrl+W, middle-click)"
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.close_tab(ix, window, cx);
+                                        })),
+                                )
+                            } else if dirty {
+                                el.text_color(theme.warning).child("●")
+                            } else {
+                                el
+                            }
+                        }),
                 )
         });
         h_flex()
@@ -1215,6 +1279,52 @@ impl Workspace {
 
     pub(crate) fn is_loading(&self) -> bool {
         self.loading
+    }
+}
+
+/// What a tab shows next to its method: the request's name, or for an
+/// unsaved request its URL path. A leading method in the name ("GET ping")
+/// is dropped because the method is shown already.
+pub(crate) fn tab_label(name: &str, method: &str, saved: bool, url: &str) -> String {
+    let name = name.trim();
+    let from_url = !saved && (name == "Untitled" || name == url.trim());
+    let label = if from_url {
+        let short = url_label(url);
+        if short.is_empty() {
+            "Untitled".to_string()
+        } else {
+            short
+        }
+    } else {
+        name.to_string()
+    };
+    match label.split_once(' ') {
+        Some((first, rest)) if first == method && !rest.trim().is_empty() => {
+            rest.trim().to_string()
+        }
+        _ => label,
+    }
+}
+
+/// `https://api.example.com/v1/orders?x=1` → `/v1/orders`; `{{base}}/json` → `/json`.
+fn url_label(url: &str) -> String {
+    let url = url.trim();
+    let no_query = url.split(['?', '#']).next().unwrap_or("");
+    let rest = match no_query.split_once("://") {
+        Some((_, r)) => r,
+        None => no_query,
+    };
+    let rest = match rest.strip_prefix("{{") {
+        Some(r) => r.split_once("}}").map(|(_, p)| p).unwrap_or(""),
+        None => rest,
+    };
+    match rest.find('/') {
+        Some(i) if rest[i..].len() > 1 => rest[i..].to_string(),
+        // No path: the host (or variable) is the most telling part.
+        _ => {
+            let host = rest.trim_end_matches('/');
+            if host.is_empty() { no_query } else { host }.to_string()
+        }
     }
 }
 
@@ -1398,5 +1508,43 @@ impl Render for Workspace {
             )
             // Last, so it is painted above everything else.
             .when(self.file_drag, |el| el.child(drop_overlay(cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn tab_labels() {
+        assert_eq!(tab_label("Untitled", "GET", false, ""), "Untitled");
+        assert_eq!(
+            tab_label(
+                "Untitled",
+                "GET",
+                false,
+                "https://api.example.com/v1/orders?x=1"
+            ),
+            "/v1/orders"
+        );
+        assert_eq!(
+            tab_label("Untitled", "GET", false, "https://api.example.com"),
+            "api.example.com"
+        );
+        assert_eq!(
+            tab_label("Untitled", "GET", false, "{{base_url}}/json?limit=2"),
+            "/json"
+        );
+        assert_eq!(
+            tab_label("Untitled", "GET", false, "{{base_url}}"),
+            "{{base_url}}"
+        );
+        let url = "https://x.dev/a/b";
+        assert_eq!(tab_label(url, "GET", false, url), "/a/b");
+        assert_eq!(tab_label("GET ping", "GET", true, "https://x.dev"), "ping");
+        assert_eq!(tab_label("Get order", "GET", true, ""), "Get order");
+        assert_eq!(tab_label("GET", "GET", true, ""), "GET");
+        assert_eq!(tab_label("List orders", "GET", true, ""), "List orders");
     }
 }

@@ -301,6 +301,11 @@ impl RequestTab {
             .update(cx, |r, cx| r.set_validation(message.map(Into::into), cx));
     }
 
+    /// The URL as typed (variables unresolved).
+    pub fn url_text(&self, cx: &App) -> String {
+        self.url.read(cx).value().to_string()
+    }
+
     pub fn send(&mut self, vars: Variables, window: &mut Window, cx: &mut Context<Self>) {
         if self.inflight.is_some() {
             return;
