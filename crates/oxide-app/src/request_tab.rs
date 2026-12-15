@@ -64,7 +64,6 @@ pub struct RequestTab {
     request: Entity<RequestPanel>,
     response: Entity<ResponsePanel>,
     inflight: Option<InFlight>,
-    validation: Option<SharedString>,
     pub name: SharedString,
     pub origin: Option<Origin>,
     pub dirty: bool,
@@ -117,6 +116,7 @@ impl RequestTab {
                 |this, url, ev: &InputEvent, window, cx| match ev {
                     InputEvent::PressEnter { .. } => cx.emit(TabEvent::Submit),
                     InputEvent::Change => {
+                        this.show_validation(None, cx);
                         let text = url.read(cx).value().to_string();
                         this.request
                             .update(cx, |r, cx| r.sync_path_vars(&text, window, cx));
@@ -130,7 +130,10 @@ impl RequestTab {
                     this.mark_dirty(cx);
                 }
             }),
-            cx.subscribe(&request, |this, _, _: &Edited, cx| this.mark_dirty(cx)),
+            cx.subscribe(&request, |this, _, _: &Edited, cx| {
+                this.show_validation(None, cx);
+                this.mark_dirty(cx);
+            }),
             cx.subscribe_in(&request, window, |this, _, ev: &ShowExample, window, cx| {
                 if let Some(e) = this.examples.get(ev.0).cloned() {
                     this.response
@@ -157,7 +160,6 @@ impl RequestTab {
             request,
             response,
             inflight: None,
-            validation: None,
             name: "Untitled".into(),
             origin: None,
             dirty: false,
@@ -198,7 +200,7 @@ impl RequestTab {
         self.name = name.to_string().into();
         self.origin = origin;
         self.dirty = false;
-        self.validation = None;
+        self.show_validation(None, cx);
         cx.emit(TabEvent::Changed);
         cx.notify();
     }
@@ -239,7 +241,7 @@ impl RequestTab {
         url.update(cx, |s, cx| s.focus(window, cx));
     }
 
-    fn mark_dirty(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn mark_dirty(&mut self, cx: &mut Context<Self>) {
         if !self.dirty {
             self.dirty = true;
             cx.emit(TabEvent::Changed);
@@ -295,8 +297,13 @@ impl RequestTab {
     }
 
     pub fn show_validation(&mut self, message: Option<String>, cx: &mut Context<Self>) {
-        self.validation = message.map(Into::into);
-        cx.notify();
+        self.response
+            .update(cx, |r, cx| r.set_validation(message.map(Into::into), cx));
+    }
+
+    /// The URL as typed (variables unresolved).
+    pub fn url_text(&self, cx: &App) -> String {
+        self.url.read(cx).value().to_string()
     }
 
     pub fn send(&mut self, vars: Variables, window: &mut Window, cx: &mut Context<Self>) {
@@ -310,7 +317,7 @@ impl RequestTab {
                 return;
             }
         };
-        self.validation = None;
+        self.show_validation(None, cx);
 
         // For the diagnosis view only; resolving here keeps {{base_url}} hosts accurate.
         let target = vars
@@ -433,23 +440,6 @@ impl RequestTab {
                 )
             })
             .child(div().flex_1().child(Input::new(&self.url).small()))
-            .child(
-                Button::new("copy-curl")
-                    .small()
-                    .ghost()
-                    .label("cURL")
-                    .tooltip("Copy as cURL ({{variables}} are not resolved)")
-                    .on_click(cx.listener(|this, _, window, cx| match this.effective_spec(cx) {
-                        Ok(spec) => {
-                            cx.write_to_clipboard(ClipboardItem::new_string(oxide_core::curl::export(&spec)));
-                            window.push_notification(
-                                Notification::info("Copied as cURL. {{variables}} are not resolved, so no secrets are copied."),
-                                cx,
-                            );
-                        }
-                        Err(e) => this.show_validation(Some(e), cx),
-                    })),
-            )
             .child(if running {
                 Button::new("cancel")
                     .small()
@@ -469,6 +459,38 @@ impl RequestTab {
                     })
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(TabEvent::Submit)))
             })
+            .child(
+                Button::new("copy-curl")
+                    .small()
+                    .ghost()
+                    .label("cURL")
+                    .tooltip("Copy as cURL ({{variables}} are not resolved)")
+                    .on_click(cx.listener(|this, _, window, cx| match this.effective_spec(cx) {
+                        Ok(spec) => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(oxide_core::curl::export(&spec)));
+                            window.push_notification(
+                                Notification::info("Copied as cURL. {{variables}} are not resolved, so no secrets are copied."),
+                                cx,
+                            );
+                        }
+                        Err(e) => this.show_validation(Some(e), cx),
+                    })),
+            )
+    }
+
+    /// Alt+1…7: shows a request editor section and focuses its editor.
+    pub fn show_request_section(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.request
+            .update(cx, |r, cx| r.show_section(ix, window, cx));
+    }
+
+    /// Alt+Shift+B/H/T: shows a response tab.
+    pub fn show_response_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.response.update(cx, |r, cx| r.show_tab(ix, cx));
+    }
+
+    pub fn copy_response_body(&mut self, cx: &mut Context<Self>) {
+        self.response.update(cx, |r, cx| r.copy_body(cx));
     }
 
     pub fn set_vertical(&mut self, vertical: bool, cx: &mut Context<Self>) {
@@ -490,13 +512,9 @@ impl Render for RequestTab {
                 .child(resizable_panel().child(self.response.clone()))
                 .into_any_element()
         };
-        let danger = cx.theme().danger;
         v_flex()
             .size_full()
             .child(self.render_request_bar(cx))
-            .when_some(self.validation.clone(), |el, msg| {
-                el.child(div().px_3().py_1().text_sm().text_color(danger).child(msg))
-            })
             .child(div().flex_1().min_h_0().child(split))
     }
 }

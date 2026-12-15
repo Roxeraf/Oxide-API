@@ -1737,6 +1737,45 @@ pub fn export_all(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Work
     .detach();
 }
 
+/// Ctrl+/: every keyboard shortcut, grouped. Esc or a click outside closes it.
+pub fn shortcuts(window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, |dialog, _, cx| {
+        let theme = cx.theme();
+        let mut body = v_flex().gap_1().text_sm();
+        let mut group = "";
+        for (g, what, keys) in crate::shortcut_list() {
+            if g != group {
+                group = g;
+                body = body.child(
+                    div()
+                        .pt_2()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .child(g),
+                );
+            }
+            body = body.child(
+                h_flex()
+                    .gap_4()
+                    .justify_between()
+                    .child(div().min_w_0().child(what))
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_1p5()
+                            .rounded_sm()
+                            .bg(theme.secondary)
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .child(keys),
+                    ),
+            );
+        }
+        dialog.title("Keyboard shortcuts").w(px(520.)).child(body)
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -738,6 +738,34 @@ fn kv_lines(list: &[KeyValue], sep: &str) -> String {
     out
 }
 
+impl RequestPanel {
+    /// Shows a section by its tab position and focuses its editor, if it has one.
+    pub fn show_section(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let section = match ix {
+            0 => Section::Params,
+            1 => Section::Headers,
+            2 => Section::Body,
+            3 => Section::Auth,
+            4 => Section::Settings,
+            5 => Section::Docs,
+            6 if !self.examples.is_empty() => Section::Examples,
+            _ => return,
+        };
+        self.section = section;
+        match section {
+            Section::Params => self.params.update(cx, |e, cx| e.focus(window, cx)),
+            Section::Headers => self.headers.update(cx, |e, cx| e.focus(window, cx)),
+            Section::Body => match self.body_mode {
+                BodyMode::None => {}
+                BodyMode::Binary => self.body_file.update(cx, |e, cx| e.focus(window, cx)),
+                _ => self.body.update(cx, |e, cx| e.focus(window, cx)),
+            },
+            _ => {}
+        }
+        cx.notify();
+    }
+}
+
 impl Render for RequestPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
@@ -754,6 +782,19 @@ impl Render for RequestPanel {
             Section::Examples => self.render_examples(cx),
         };
         let has_docs = !self.description.read(cx).value().trim().is_empty();
+        // Counts like the response's "Headers 3", so a glance shows what is set.
+        let counted = |name: &str, n: usize| {
+            if n == 0 {
+                name.to_string()
+            } else {
+                format!("{name} {n}")
+            }
+        };
+        let params_label = counted(
+            "Params",
+            active_lines(&self.params.read(cx).value()) + self.path_vars.len(),
+        );
+        let headers_label = counted("Headers", active_lines(&self.headers.read(cx).value()));
         let example_count = self.examples.len();
         let body_label = match self.body_mode {
             BodyMode::None => "Body".to_string(),
@@ -777,8 +818,8 @@ impl Render for RequestPanel {
                             .underline()
                             .xsmall()
                             .selected_index(tab_ix)
-                            .child(Tab::new().label("Params"))
-                            .child(Tab::new().label("Headers"))
+                            .child(Tab::new().label(params_label))
+                            .child(Tab::new().label(headers_label))
                             .child(Tab::new().label(body_label))
                             .child(Tab::new().label(auth_label))
                             .child(Tab::new().label(if self.verify_tls {
@@ -808,11 +849,25 @@ impl Render for RequestPanel {
     }
 }
 
+/// Lines that are sent: not blank and not disabled with `#`.
+fn active_lines(text: &str) -> usize {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     // The Kit glob re-exports GPUI's `test` attribute; use the standard one.
     use core::prelude::v1::test;
+
+    #[test]
+    fn counts_active_lines() {
+        assert_eq!(active_lines(""), 0);
+        assert_eq!(active_lines("a=1\n\n  # b=2\nc=3\n"), 2);
+    }
 
     #[test]
     fn form_lines_round_trip() {
