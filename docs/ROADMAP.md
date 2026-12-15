@@ -6,15 +6,23 @@ Repository, stack review, GPUI spike and decision (ADR-001), workspace, build, t
 ## Phase 1 – Working vertical slice ✅ (see CURRENT-STATE for verification status)
 URL + method → send → response with formatted JSON, status, time, size; cancel; understandable errors.
 
-## Phase 2 – Usable API client (next)
-1. Request tabs (multiple open requests)
-2. Query parameter table synced with the URL
-3. Environments (Development/Testing/Staging/Production), `{{variable}}` editor, secret variables in the OS credential store (`keyring`)
-4. `oxide-storage`: collections as TOML files (one file per request, deterministic key order, no secrets), folders, duplicate/move/delete
-5. History in SQLite with retention and size limits; sensitive values redacted
-6. Import: Postman Collection v2.1 and environments (with an explicit report of unsupported features; scripts never executed), cURL import/export, native export
-7. Response search, JSON tree view, XML formatting (quick-xml), multipart file parts
-8. Left sidebar (collections, history, environments, search), global search, settings
+## Phase 2 – Usable API client (in progress)
+Done (see CURRENT-STATE for how each was verified):
+- ✅ Request tabs, save/dirty state, keyboard shortcuts
+- ✅ Query parameter editor (lines, `#` disables)
+- ✅ Environments with editor and selector; collection variables layered under them; secrets in the OS credential store
+- ✅ `oxide-storage`: collections as TOML files (one file per request, deterministic, no secrets), folders, rename/duplicate/move/delete
+- ✅ History in SQLite with retention and size limits; secrets stripped
+- ✅ Import: Postman Collection v2.0/v2.1 and environments with an import report (scripts never imported or run); cURL import; copy as cURL
+- ✅ Sidebar (collections tree, history, filter, context menus); settings remembered (environment, layout, theme)
+
+Open:
+1. Export: native (zip/dir) and Postman v2.1
+2. Quit prompt for unsaved tabs
+3. Response search, JSON tree view, XML formatting (quick-xml)
+4. Multipart file fields, path variables (`:id`)
+5. Global search across collections and history; open a collection directory from a Git checkout
+6. Verify on macOS (Apple Silicon) and Windows
 
 ## Phase 3 – Professional diagnostics
 Separate TCP connect and TLS handshake timing, certificate inspection (chain, SANs,

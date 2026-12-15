@@ -107,3 +107,7 @@ pub(crate) fn request_key(request_id: &str, slot: &str) -> String {
 pub(crate) fn env_key(env_id: &str, var: &str) -> String {
     format!("env/{env_id}/{var}")
 }
+
+pub(crate) fn collection_key(collection_id: &str, var: &str) -> String {
+    format!("collection/{collection_id}/{var}")
+}

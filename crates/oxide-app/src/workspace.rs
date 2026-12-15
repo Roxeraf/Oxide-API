@@ -1,247 +1,762 @@
-//! The main window: request bar, request editor and response viewer.
+//! The main window: toolbar, sidebar, request tabs.
+//!
+//! The workspace owns the user's library (collections, environments,
+//! history). Disk and credential-store work runs on the background executor;
+//! the UI thread only applies results.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui_kit::component::{
-    ActiveTheme as _, IndexPath, Sizable as _,
+    ActiveTheme as _, IndexPath, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState},
-    resizable::{h_resizable, resizable_panel, v_resizable},
+    input::InputState,
+    notification::Notification,
+    resizable::{h_resizable, resizable_panel},
     select::{Select, SelectEvent, SelectState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use oxide_core::{Method, RequestSpec, Variables};
-use oxide_http::CancellationToken;
+use oxide_core::collection::{Collection, Environment, Item, SavedRequest, new_id};
+use oxide_core::{RequestSpec, Variables};
+use oxide_storage::{FileStore, History, HistoryEntry, HistoryLimits, KeyringStore, SecretStore};
 
-use crate::request_panel::RequestPanel;
-use crate::response_panel::{PreparedBody, ResponsePanel, Target};
-use crate::{CancelRequest, FocusUrl, SendRequest, Services, ToggleTheme, style};
+use crate::request_tab::{Origin, RequestTab, TabEvent};
+use crate::{
+    CancelRequest, CloseTab, FocusUrl, NewTab, SaveRequest, SendRequest, Services, ToggleTheme,
+    style,
+};
 
-const CUSTOM: &str = "Custom…";
+pub const NO_ENVIRONMENT: &str = "No environment";
 
-fn method_items() -> Vec<SharedString> {
-    Method::STANDARD
-        .iter()
-        .map(|m| SharedString::from(m.as_str().to_string()))
-        .chain([SharedString::from(CUSTOM)])
-        .collect()
+/// Where "Save" puts a new request.
+pub enum Destination {
+    Existing(String),
+    /// A new collection with this name.
+    New(String),
+}
+const HISTORY_SHOWN: u32 = 300;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SidebarMode {
+    Collections,
+    History,
 }
 
 pub struct Workspace {
-    services: Services,
+    pub(crate) services: Services,
     focus: FocusHandle,
-    method: Entity<SelectState<Vec<SharedString>>>,
-    method_name: SharedString,
-    custom_method: Entity<InputState>,
-    url: Entity<InputState>,
-    request: Entity<RequestPanel>,
-    response: Entity<ResponsePanel>,
-    inflight: Option<InFlight>,
-    validation: Option<SharedString>,
+    pub(crate) tabs: Vec<Entity<RequestTab>>,
+    pub(crate) active: usize,
     vertical: bool,
+    theme: Option<oxide_storage::ThemeChoice>,
+    pub(crate) collections: Vec<Collection>,
+    pub(crate) environments: Vec<Environment>,
+    pub(crate) active_env: Option<String>,
+    env_select: Entity<SelectState<Vec<SharedString>>>,
+    pub(crate) files: Option<Arc<FileStore>>,
+    pub(crate) history: Option<Arc<History>>,
+    pub(crate) history_items: Vec<HistoryEntry>,
+    pub(crate) sidebar_mode: SidebarMode,
+    pub(crate) filter: Entity<InputState>,
+    pub(crate) collapsed: HashSet<String>,
+    pub(crate) sidebar_rows: Vec<crate::sidebar::Row>,
+    pub(crate) sidebar_scroll: UniformListScrollHandle,
+    /// Why secrets cannot be saved, if the OS credential store is unavailable.
+    pub(crate) store_warning: Option<String>,
+    loading: bool,
     _subscriptions: Vec<Subscription>,
 }
 
-struct InFlight {
-    cancel: CancellationToken,
-    _task: Task<()>,
+/// Everything read from disk at startup.
+struct Loaded {
+    files: Arc<FileStore>,
+    history: Option<Arc<History>>,
+    collections: Vec<Collection>,
+    environments: Vec<Environment>,
+    history_items: Vec<HistoryEntry>,
+    notes: Vec<String>,
+    store_warning: Option<String>,
+    settings: oxide_storage::Settings,
+}
+
+fn load_library(dir: PathBuf) -> Loaded {
+    let mut notes = Vec::new();
+    let (secrets, store_warning): (Arc<dyn SecretStore>, _) = match KeyringStore::open() {
+        Ok(s) => (Arc::new(s), None),
+        Err(e) => {
+            let reason = match e {
+                oxide_storage::SecretError::Unavailable(r) => r,
+                other => other.to_string(),
+            };
+            (
+                Arc::new(oxide_storage::UnavailableStore(reason.clone())),
+                Some(reason),
+            )
+        }
+    };
+    let files = Arc::new(FileStore::new(&dir, secrets));
+    let (collections, n1) = files.load_collections();
+    let (environments, n2) = files.load_environments();
+    notes.extend(
+        n1.into_iter()
+            .chain(n2)
+            .map(|n| format!("{}: {}", n.location, n.message)),
+    );
+    let history = match std::fs::create_dir_all(&dir)
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            History::open(&dir.join("history.sqlite3"), HistoryLimits::default())
+                .map_err(|e| e.to_string())
+        }) {
+        Ok(h) => Some(Arc::new(h)),
+        Err(e) => {
+            notes.push(format!("History is off: {e}"));
+            None
+        }
+    };
+    let history_items = history
+        .as_ref()
+        .and_then(|h| h.list(HISTORY_SHOWN, None).ok())
+        .unwrap_or_default();
+    let settings = oxide_storage::Settings::load(&dir);
+    Loaded {
+        settings,
+        files,
+        history,
+        collections,
+        environments,
+        history_items,
+        notes,
+        store_warning,
+    }
 }
 
 impl Workspace {
     pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let method =
-            cx.new(|cx| SelectState::new(method_items(), Some(IndexPath::new(0)), window, cx));
-        let custom_method = cx.new(|cx| InputState::new(window, cx).placeholder("METHOD"));
-        let url = cx
-            .new(|cx| InputState::new(window, cx).placeholder("https://api.example.com/v1/orders"));
-        let request = cx.new(|cx| RequestPanel::new(window, cx));
-        let response = cx.new(|cx| ResponsePanel::new(window, cx));
-
+        let env_select = cx.new(|cx| {
+            SelectState::new(
+                vec![SharedString::from(NO_ENVIRONMENT)],
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         let subscriptions = vec![
             cx.subscribe_in(
-                &method,
+                &env_select,
                 window,
-                |this, _, ev: &SelectEvent<Vec<SharedString>>, window, cx| {
-                    let SelectEvent::Confirm(Some(value)) = ev else {
+                |this, _, ev: &SelectEvent<Vec<SharedString>>, _, cx| {
+                    let SelectEvent::Confirm(Some(name)) = ev else {
                         return;
                     };
-                    this.method_name = value.clone();
-                    if value.as_ref() == CUSTOM {
-                        this.custom_method.update(cx, |s, cx| s.focus(window, cx));
-                    }
+                    this.active_env = this
+                        .environments
+                        .iter()
+                        .find(|e| e.name == name.as_ref())
+                        .map(|e| e.id.clone());
+                    this.save_settings(cx);
                     cx.notify();
                 },
             ),
-            cx.subscribe_in(&url, window, |this, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    this.send(window, cx);
-                }
-            }),
+            cx.observe(&filter, |_, _, cx| cx.notify()),
         ];
 
-        url.update(cx, |s, cx| s.focus(window, cx));
-
-        Self {
+        let mut this = Self {
             services,
             focus: cx.focus_handle(),
-            method,
-            method_name: "GET".into(),
-            custom_method,
-            url,
-            request,
-            response,
-            inflight: None,
-            validation: None,
+            tabs: Vec::new(),
+            active: 0,
             vertical: false,
+            theme: None,
+            collections: Vec::new(),
+            environments: Vec::new(),
+            active_env: None,
+            env_select,
+            files: None,
+            history: None,
+            history_items: Vec::new(),
+            sidebar_mode: SidebarMode::Collections,
+            filter,
+            collapsed: HashSet::new(),
+            sidebar_rows: Vec::new(),
+            sidebar_scroll: UniformListScrollHandle::new(),
+            store_warning: None,
+            loading: true,
             _subscriptions: subscriptions,
-        }
-    }
-
-    fn build_spec(&self, cx: &App) -> Result<RequestSpec, String> {
-        let method = if self.method_name.as_ref() == CUSTOM {
-            Method::parse(&self.custom_method.read(cx).value()).map_err(|e| e.to_string())?
-        } else {
-            Method::parse(&self.method_name).map_err(|e| e.to_string())?
         };
-        let parts = self.request.read(cx).parts(cx)?;
-        Ok(RequestSpec {
-            method,
-            url: self.url.read(cx).value().to_string(),
-            query: Vec::new(),
-            headers: parts.headers,
-            auth: parts.auth,
-            body: parts.body,
-            settings: parts.settings,
-        })
-    }
-
-    pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.inflight.is_some() {
-            return;
+        this.new_tab(window, cx);
+        if let Some(tab) = this.tabs.first() {
+            RequestTab::focus_url(tab, window, cx);
         }
-        let spec = match self.build_spec(cx) {
-            Ok(spec) => spec,
-            Err(e) => {
-                self.validation = Some(e.into());
-                cx.notify();
-                return;
-            }
-        };
-        self.validation = None;
 
-        let target = oxide_core::resolve::parse_url(&spec.url)
-            .map(|u| Target {
-                host_is_ip: matches!(u.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))),
-                https: u.scheme() == "https",
-            })
-            .unwrap_or_default();
-
-        let cancel = CancellationToken::new();
-        let (tx, rx) = futures_channel::oneshot::channel();
-        let engine = self.services.engine.clone();
-        let token = cancel.clone();
-        // Everything slow (network, JSON validation, formatting, line indexing)
-        // happens on the network runtime; the UI thread only applies results.
-        self.services.runtime.spawn(async move {
-            let vars = Variables::new();
-            let result = match engine.send(&spec, &vars, token).await {
-                Ok(mut resp) => match tokio::task::spawn_blocking(move || {
-                    let body = PreparedBody::prepare(&mut resp);
-                    (resp, body)
+        match this.services.data_dir.clone() {
+            Some(dir) => {
+                let task = cx.background_spawn(async move { load_library(dir) });
+                cx.spawn_in(window, async move |this, cx| {
+                    let loaded = task.await;
+                    this.update_in(cx, |this, window, cx| this.apply_loaded(loaded, window, cx))
+                        .ok();
                 })
-                .await
-                {
-                    Ok(done) => Ok(done),
-                    Err(e) => Err(oxide_http::HttpError::from_internal(e.to_string())),
-                },
-                Err(e) => Err(e),
-            };
-            let _ = tx.send(result);
-        });
+                .detach();
+            }
+            None => {
+                this.loading = false;
+                this.store_warning = Some("no data directory on this system".into());
+            }
+        }
+        this
+    }
 
-        self.response.update(cx, |r, cx| r.start(cx));
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let result = rx.await.unwrap_or_else(|_| {
-                Err(oxide_http::HttpError::from_internal(
-                    "request task ended".into(),
-                ))
-            });
-            this.update_in(cx, |this, window, cx| {
-                this.inflight = None;
-                this.response
-                    .update(cx, |r, cx| r.finish(result, target, window, cx));
-                cx.notify();
-            })
-            .ok();
-        });
-        self.inflight = Some(InFlight {
-            cancel,
-            _task: task,
-        });
+    fn apply_loaded(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
+        self.loading = false;
+        self.files = Some(loaded.files);
+        self.history = loaded.history;
+        self.collections = loaded.collections;
+        self.environments = loaded.environments;
+        self.history_items = loaded.history_items;
+        if let Some(why) = &loaded.store_warning {
+            tracing::warn!(reason = %why, "OS credential store unavailable; secrets will not be saved");
+        }
+        self.store_warning = loaded.store_warning;
+        self.active_env = loaded.settings.active_environment;
+        if loaded.settings.stacked_layout {
+            self.set_vertical(true, cx);
+        }
+        self.theme = loaded.settings.theme;
+        if let Some(choice) = self.theme {
+            style::set_theme(choice == oxide_storage::ThemeChoice::Dark, window, cx);
+        }
+        self.refresh_env_select(window, cx);
+        if !loaded.notes.is_empty() {
+            self.notify_lines(
+                "Some files could not be read completely",
+                &loaded.notes,
+                window,
+                cx,
+            );
+        }
         cx.notify();
     }
 
-    fn cancel(&mut self, cx: &mut Context<Self>) {
-        if let Some(f) = &self.inflight {
-            f.cancel.cancel();
+    // ---- notifications ----
+
+    pub(crate) fn notify_lines(
+        &self,
+        title: &str,
+        lines: &[String],
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        const SHOWN: usize = 6;
+        let mut text = lines
+            .iter()
+            .take(SHOWN)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        if lines.len() > SHOWN {
+            text.push_str(&format!("\n… and {} more", lines.len() - SHOWN));
+        }
+        window.push_notification(
+            Notification::warning(text)
+                .title(title.to_string())
+                .autohide(false),
+            cx,
+        );
+    }
+
+    pub(crate) fn toast(
+        &self,
+        message: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.push_notification(Notification::info(message), cx);
+    }
+
+    // ---- tabs ----
+
+    pub(crate) fn new_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<RequestTab> {
+        let services = self.services.clone();
+        let vertical = self.vertical;
+        let tab = cx.new(|cx| {
+            let mut t = RequestTab::new(services, window, cx);
+            t.set_vertical(vertical, cx);
+            t
+        });
+        let sub = cx.subscribe_in(
+            &tab,
+            window,
+            |this, tab, ev: &TabEvent, window, cx| match ev {
+                TabEvent::Submit => {
+                    if let Some(ix) = this.tabs.iter().position(|t| t == tab) {
+                        this.send_tab(ix, window, cx);
+                    }
+                }
+                TabEvent::Changed => cx.notify(),
+                TabEvent::Finished {
+                    spec,
+                    outcome,
+                    origin,
+                } => this.record_history((**spec).clone(), outcome.clone(), origin.clone(), cx),
+            },
+        );
+        self._subscriptions.push(sub);
+        self.tabs.push(tab.clone());
+        self.active = self.tabs.len() - 1;
+        cx.notify();
+        tab
+    }
+
+    pub(crate) fn active_tab(&self) -> Option<&Entity<RequestTab>> {
+        self.tabs.get(self.active)
+    }
+
+    pub(crate) fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix < self.tabs.len() {
+            self.active = ix;
+            let tab = self.tabs[ix].clone();
+            RequestTab::focus_url(&tab, window, cx);
             cx.notify();
         }
     }
 
-    fn render_request_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let running = self.inflight.is_some();
-        let theme = cx.theme();
-        let method_color = style::method_color(&self.method_name, cx);
-        h_flex()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .w(px(112.))
-                    .flex_none()
-                    .text_color(method_color)
-                    .child(Select::new(&self.method).small().menu_width(px(140.))),
-            )
-            .when(self.method_name.as_ref() == CUSTOM, |el| {
-                el.child(
-                    div()
-                        .w(px(110.))
-                        .flex_none()
-                        .child(Input::new(&self.custom_method).small()),
-                )
-            })
-            .child(div().flex_1().child(Input::new(&self.url).small()))
-            .child(if running {
-                Button::new("cancel")
-                    .small()
-                    .danger()
-                    .label("Cancel")
-                    .tooltip("Cancel request (Esc)")
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
-            } else {
-                Button::new("send")
-                    .small()
-                    .primary()
-                    .label("Send")
-                    .tooltip(if cfg!(target_os = "macos") {
-                        "Send (⌘↩)"
-                    } else {
-                        "Send (Ctrl+Enter)"
+    pub(crate) fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        if tab.read(cx).dirty {
+            let name = tab.read(cx).name.clone();
+            let tab = tab.clone();
+            let this = cx.entity().downgrade();
+            crate::dialogs::confirm(
+                window,
+                cx,
+                format!("Close \"{name}\" without saving?"),
+                "Your changes to this request will be lost.".into(),
+                "Close without saving",
+                move |window, cx| {
+                    this.update(cx, |this, cx| {
+                        if let Some(ix) = this.tabs.iter().position(|t| *t == tab) {
+                            this.remove_tab(ix, window, cx);
+                        }
                     })
-                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+                    .ok();
+                },
+            );
+        } else {
+            self.remove_tab(ix, window, cx);
+        }
+    }
+
+    fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        let tab = self.tabs.remove(ix);
+        tab.update(cx, |t, cx| t.cancel(cx));
+        if self.tabs.is_empty() {
+            self.new_tab(window, cx);
+        }
+        if self.active >= self.tabs.len() || self.active > ix {
+            self.active = self.active.saturating_sub(1).min(self.tabs.len() - 1);
+        }
+        self.activate(self.active, window, cx);
+    }
+
+    /// Opens a request in a tab: focuses its tab if already open, reuses an
+    /// empty untouched tab, or opens a new one.
+    pub(crate) fn open_request(
+        &mut self,
+        name: &str,
+        spec: &RequestSpec,
+        origin: Option<Origin>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(o) = &origin
+            && let Some(ix) = self
+                .tabs
+                .iter()
+                .position(|t| t.read(cx).origin.as_ref() == Some(o))
+        {
+            self.activate(ix, window, cx);
+            return;
+        }
+        let reusable = self.active_tab().filter(|t| {
+            let t = t.read(cx);
+            t.origin.is_none()
+                && !t.dirty
+                && !t.is_running()
+                && t.spec(cx).is_ok_and(|s| s.url.is_empty())
+        });
+        let tab = match reusable {
+            Some(t) => t.clone(),
+            None => self.new_tab(window, cx),
+        };
+        tab.update(cx, |t, cx| t.load(name, spec, origin, window, cx));
+        self.active = self.tabs.iter().position(|t| *t == tab).unwrap_or(0);
+        cx.notify();
+    }
+
+    // ---- sending and history ----
+
+    /// Variables for a tab: its collection's, overridden by the active environment's.
+    pub(crate) fn variables_for(&self, origin: Option<&Origin>) -> Variables {
+        let collection =
+            origin.and_then(|o| self.collections.iter().find(|c| c.id == o.collection_id));
+        oxide_core::collection::layered_variables(collection, self.active_environment())
+    }
+
+    pub(crate) fn active_environment(&self) -> Option<&Environment> {
+        let id = self.active_env.as_ref()?;
+        self.environments.iter().find(|e| &e.id == id)
+    }
+
+    fn send_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix).cloned() else {
+            return;
+        };
+        let vars = self.variables_for(tab.read(cx).origin.as_ref());
+        tab.update(cx, |t, cx| t.send(vars, window, cx));
+    }
+
+    pub(crate) fn set_collection_variables(
+        &mut self,
+        cid: &str,
+        vars: Vec<oxide_core::collection::EnvVar>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(c) = self.collection_mut(cid) {
+            c.variables = vars;
+            self.persist_collection(cid, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn record_history(
+        &mut self,
+        spec: RequestSpec,
+        outcome: oxide_storage::Outcome,
+        origin: Option<Origin>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(history) = self.history.clone() else {
+            return;
+        };
+        let env = self.active_environment().map(|e| e.name.clone());
+        let task = cx.background_spawn(async move {
+            let request_id = origin.map(|o| o.request_id);
+            if let Err(e) = history.record(&spec, env.as_deref(), request_id.as_deref(), outcome) {
+                tracing::warn!(error = %e, "history entry not recorded");
+            }
+            history.list(HISTORY_SHOWN, None).unwrap_or_default()
+        });
+        cx.spawn(async move |this, cx| {
+            let items = task.await;
+            this.update(cx, |this, cx| {
+                this.history_items = items;
+                cx.notify();
             })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn delete_history(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
+        let Some(history) = self.history.clone() else {
+            return;
+        };
+        let task = cx.background_spawn(async move {
+            let _ = match id {
+                Some(id) => history.delete(id),
+                None => history.clear(),
+            };
+            history.list(HISTORY_SHOWN, None).unwrap_or_default()
+        });
+        cx.spawn(async move |this, cx| {
+            let items = task.await;
+            this.update(cx, |this, cx| {
+                this.history_items = items;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ---- collections ----
+
+    pub(crate) fn collection_mut(&mut self, id: &str) -> Option<&mut Collection> {
+        self.collections.iter_mut().find(|c| c.id == id)
+    }
+
+    /// Writes a collection in the background; reports secrets that could not be stored.
+    pub(crate) fn persist_collection(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(files), Some(c)) = (
+            self.files.clone(),
+            self.collections.iter().find(|c| c.id == id).cloned(),
+        ) else {
+            return;
+        };
+        let task = cx.background_spawn(async move { files.save_collection(&c) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(notes) if notes.is_empty() => {}
+                Ok(notes) => {
+                    let lines: Vec<String> = notes
+                        .iter()
+                        .map(|n| format!("{}: {}", n.location, n.message))
+                        .collect();
+                    this.notify_lines("Saved without some secrets", &lines, window, cx);
+                }
+                Err(e) => {
+                    this.notify_lines("Could not save collection", &[e.to_string()], window, cx)
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn forget_request_secrets(&self, ids: Vec<String>, cx: &mut Context<Self>) {
+        if let Some(files) = self.files.clone() {
+            cx.background_spawn(async move {
+                for id in ids {
+                    files.forget_request_secrets(&id);
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn delete_collection_files(&self, c: Collection, cx: &mut Context<Self>) {
+        if let Some(files) = self.files.clone() {
+            cx.background_spawn(async move {
+                if let Err(e) = files.delete_collection(&c) {
+                    tracing::warn!(error = %e, "collection not deleted");
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn add_collection(
+        &mut self,
+        c: Collection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = c.id.clone();
+        self.collections.push(c);
+        self.collections.sort_by_key(|c| c.name.to_lowercase());
+        self.sidebar_mode = SidebarMode::Collections;
+        self.persist_collection(&id, window, cx);
+        cx.notify();
+    }
+
+    /// Ctrl+S: updates the saved request, or asks where to save a new one.
+    pub(crate) fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab().cloned() else {
+            return;
+        };
+        let spec = match tab.read(cx).spec(cx) {
+            Ok(s) => s,
+            Err(e) => {
+                tab.update(cx, |t, cx| t.show_validation(Some(e), cx));
+                return;
+            }
+        };
+        let origin = tab.read(cx).origin.clone();
+        if let Some(o) = origin
+            && let Some(c) = self.collection_mut(&o.collection_id)
+            && let Some(r) = c.request_mut(&o.request_id)
+        {
+            r.spec = spec;
+            let name = r.name.clone();
+            self.persist_collection(&o.collection_id, window, cx);
+            tab.update(cx, |t, cx| t.mark_saved(&name, o, cx));
+            cx.notify();
+            return;
+        }
+        crate::dialogs::save_request(self, tab, spec, window, cx);
+    }
+
+    /// Adds a new request to a collection (root) and binds the tab to it.
+    pub(crate) fn save_new_request(
+        &mut self,
+        tab: Entity<RequestTab>,
+        spec: RequestSpec,
+        name: String,
+        destination: Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let collection_id = match destination {
+            Destination::Existing(id) if self.collections.iter().any(|c| c.id == id) => id,
+            Destination::Existing(_) | Destination::New(_) => {
+                let new_name = match destination {
+                    Destination::New(n) if !n.trim().is_empty() => n,
+                    _ => "My Collection".into(),
+                };
+                let c = Collection::new(new_name);
+                let id = c.id.clone();
+                self.collections.push(c);
+                self.collections.sort_by_key(|c| c.name.to_lowercase());
+                id
+            }
+        };
+        let request = SavedRequest {
+            id: new_id(),
+            name: name.clone(),
+            spec,
+        };
+        let origin = Origin {
+            collection_id: collection_id.clone(),
+            request_id: request.id.clone(),
+        };
+        if let Some(c) = self.collection_mut(&collection_id) {
+            c.items.push(Item::Request(request));
+        }
+        self.collapsed.remove(&collection_id);
+        self.sidebar_mode = SidebarMode::Collections;
+        self.persist_collection(&collection_id, window, cx);
+        tab.update(cx, |t, cx| t.mark_saved(&name, origin, cx));
+        cx.notify();
+    }
+
+    // ---- environments ----
+
+    pub(crate) fn refresh_env_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .active_env
+            .as_ref()
+            .is_some_and(|id| !self.environments.iter().any(|e| &e.id == id))
+        {
+            self.active_env = None;
+        }
+        let mut items = vec![SharedString::from(NO_ENVIRONMENT)];
+        items.extend(
+            self.environments
+                .iter()
+                .map(|e| SharedString::from(e.name.clone())),
+        );
+        let selected: SharedString = self
+            .active_environment()
+            .map(|e| e.name.clone().into())
+            .unwrap_or_else(|| NO_ENVIRONMENT.into());
+        self.env_select.update(cx, |s, cx| {
+            s.set_items(items, window, cx);
+            s.set_selected_value(&selected, window, cx);
+        });
+    }
+
+    /// Replaces the environments after editing and writes the changes.
+    pub(crate) fn apply_environments(
+        &mut self,
+        envs: Vec<Environment>,
+        deleted: Vec<Environment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.environments = envs;
+        self.environments.sort_by_key(|e| e.name.to_lowercase());
+        self.refresh_env_select(window, cx);
+        cx.notify();
+        let Some(files) = self.files.clone() else {
+            return;
+        };
+        let envs = self.environments.clone();
+        let task = cx.background_spawn(async move {
+            let mut lines = Vec::new();
+            for e in &deleted {
+                if let Err(err) = files.delete_environment(e) {
+                    lines.push(format!("{}: {err}", e.name));
+                }
+            }
+            for e in &envs {
+                match files.save_environment(e) {
+                    Ok(notes) => lines.extend(
+                        notes
+                            .into_iter()
+                            .map(|n| format!("{}: {}", n.location, n.message)),
+                    ),
+                    Err(err) => lines.push(format!("{}: {err}", e.name)),
+                }
+            }
+            lines
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let lines = task.await;
+            if !lines.is_empty() {
+                this.update_in(cx, |this, window, cx| {
+                    this.notify_lines("Environments saved with problems", &lines, window, cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    // ---- rendering ----
+
+    fn set_vertical(&mut self, vertical: bool, cx: &mut Context<Self>) {
+        self.vertical = vertical;
+        for t in &self.tabs {
+            t.update(cx, |t, cx| t.set_vertical(vertical, cx));
+        }
+        cx.notify();
+    }
+
+    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dark = !cx.theme().is_dark();
+        style::set_theme(dark, window, cx);
+        self.theme = Some(if dark {
+            oxide_storage::ThemeChoice::Dark
+        } else {
+            oxide_storage::ThemeChoice::Light
+        });
+        self.save_settings(cx);
+    }
+
+    fn save_settings(&self, cx: &mut Context<Self>) {
+        if self.loading {
+            return; // do not overwrite settings that have not been read yet
+        }
+        let Some(dir) = self.services.data_dir.clone() else {
+            return;
+        };
+        let settings = oxide_storage::Settings {
+            active_environment: self.active_env.clone(),
+            stacked_layout: self.vertical,
+            theme: self.theme,
+        };
+        cx.background_spawn(async move {
+            if let Err(e) = settings.save(&dir) {
+                tracing::warn!(error = %e, "settings not saved");
+            }
+        })
+        .detach();
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let env_vars = self.active_environment().map(|e| e.vars.len());
         h_flex()
-            .h(px(32.))
+            .h(px(36.))
             .px_3()
-            .gap_3()
+            .gap_2()
             .text_xs()
             .text_color(theme.muted_foreground)
             .border_b_1()
@@ -253,8 +768,25 @@ impl Workspace {
                     .text_color(theme.foreground)
                     .child("Oxide API"),
             )
-            .child("No environment")
             .child(div().flex_1())
+            .child(
+                div()
+                    .w(px(180.))
+                    .child(Select::new(&self.env_select).xsmall().menu_width(px(220.))),
+            )
+            .child(
+                Button::new("edit-envs")
+                    .ghost()
+                    .xsmall()
+                    .label("Environments…")
+                    .tooltip(match env_vars {
+                        Some(n) => format!("Edit environments ({n} variables active)"),
+                        None => "Edit environments".to_string(),
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        crate::dialogs::environments(this, window, cx)
+                    })),
+            )
             .child(
                 Button::new("layout")
                     .ghost()
@@ -266,8 +798,9 @@ impl Workspace {
                     })
                     .tooltip("Toggle request/response layout")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.vertical = !this.vertical;
-                        cx.notify();
+                        let v = !this.vertical;
+                        this.set_vertical(v, cx);
+                        this.save_settings(cx);
                     })),
             )
             .child(
@@ -276,45 +809,158 @@ impl Workspace {
                     .xsmall()
                     .label(if theme.is_dark() { "Light" } else { "Dark" })
                     .tooltip("Toggle light/dark theme")
-                    .on_click(cx.listener(|_, _, window, cx| style::toggle_theme(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx))),
             )
+    }
+
+    fn render_tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
+            let t = tab.read(cx);
+            let method = t.method_label(cx);
+            let active = ix == self.active;
+            let color = style::method_color(&method, cx);
+            h_flex()
+                .id(("tab", ix))
+                .h_full()
+                .pl_3()
+                .pr_1()
+                .gap_1p5()
+                .max_w(px(220.))
+                .flex_none()
+                .border_r_1()
+                .border_color(theme.border)
+                .text_xs()
+                .cursor_pointer()
+                .when(active, |el| {
+                    el.bg(theme.background).text_color(theme.foreground)
+                })
+                .when(!active, |el| {
+                    el.text_color(theme.muted_foreground)
+                        .hover(|s| s.bg(theme.secondary_hover))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
+                .child(
+                    div()
+                        .text_color(color)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(method),
+                )
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(t.name.clone()),
+                )
+                .when(t.dirty, |el| {
+                    el.child(div().text_color(theme.warning).child("●"))
+                })
+                .child(
+                    Button::new(("close-tab", ix))
+                        .ghost()
+                        .xsmall()
+                        .label("×")
+                        .tooltip("Close tab")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(ix, window, cx);
+                        })),
+                )
+        });
+        h_flex()
+            .h(px(32.))
+            .flex_none()
+            .bg(theme.title_bar)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .id("tab-strip")
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .children(tabs),
+            )
+            .child(
+                Button::new("new-tab")
+                    .ghost()
+                    .xsmall()
+                    .label("+")
+                    .tooltip(if cfg!(target_os = "macos") {
+                        "New request (⌘T)"
+                    } else {
+                        "New request (Ctrl+T)"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.new_tab(window, cx);
+                        this.activate(this.tabs.len() - 1, window, cx);
+                    })),
+            )
+    }
+
+    pub(crate) fn is_loading(&self) -> bool {
+        self.loading
     }
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let split = if self.vertical {
-            v_resizable("main-split")
-                .child(resizable_panel().size(px(300.)).child(self.request.clone()))
-                .child(resizable_panel().child(self.response.clone()))
-                .into_any_element()
-        } else {
-            h_resizable("main-split")
-                .child(resizable_panel().size(px(520.)).child(self.request.clone()))
-                .child(resizable_panel().child(self.response.clone()))
-                .into_any_element()
-        };
-        let danger = cx.theme().danger;
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sidebar = crate::sidebar::render(self, window, cx);
+        let main = v_flex()
+            .size_full()
+            .child(self.render_tab_strip(cx))
+            .when_some(self.active_tab().cloned(), |el, tab| {
+                el.child(div().flex_1().min_h_0().child(tab))
+            });
         v_flex()
             .id("workspace")
             .key_context("Workspace")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &SendRequest, window, cx| this.send(window, cx)))
-            .on_action(cx.listener(|this, _: &CancelRequest, _, cx| this.cancel(cx)))
+            .on_action(cx.listener(|this, _: &SendRequest, window, cx| {
+                let ix = this.active;
+                this.send_tab(ix, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CancelRequest, _, cx| {
+                if let Some(t) = this.active_tab().cloned() {
+                    t.update(cx, |t, cx| t.cancel(cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &FocusUrl, window, cx| {
-                this.url.update(cx, |s, cx| s.focus(window, cx));
+                if let Some(t) = this.active_tab() {
+                    RequestTab::focus_url(t, window, cx);
+                }
             }))
             .on_action(
-                cx.listener(|_, _: &ToggleTheme, window, cx| style::toggle_theme(window, cx)),
+                cx.listener(|this, _: &SaveRequest, window, cx| this.save_active(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
+                this.new_tab(window, cx);
+                this.activate(this.tabs.len() - 1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                let ix = this.active;
+                this.close_tab(ix, window, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &ToggleTheme, window, cx| this.toggle_theme(window, cx)),
             )
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_toolbar(cx))
-            .child(self.render_request_bar(cx))
-            .when_some(self.validation.clone(), |el, msg| {
-                el.child(div().px_3().py_1().text_sm().text_color(danger).child(msg))
-            })
-            .child(div().flex_1().min_h_0().child(split))
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable("sidebar-split")
+                        .child(
+                            resizable_panel()
+                                .size(px(260.))
+                                .size_range(px(180.)..px(480.))
+                                .child(sidebar),
+                        )
+                        .child(resizable_panel().child(main)),
+                ),
+            )
     }
 }

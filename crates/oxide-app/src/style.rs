@@ -11,11 +11,11 @@ pub fn apply_system_theme(window: &mut Window, cx: &mut App) {
     Theme::change(mode, Some(window), cx);
 }
 
-pub fn toggle_theme(window: &mut Window, cx: &mut App) {
-    let mode = if cx.theme().is_dark() {
-        ThemeMode::Light
-    } else {
+pub fn set_theme(dark: bool, window: &mut Window, cx: &mut App) {
+    let mode = if dark {
         ThemeMode::Dark
+    } else {
+        ThemeMode::Light
     };
     Theme::change(mode, Some(window), cx);
     window.refresh();

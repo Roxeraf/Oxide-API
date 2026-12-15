@@ -24,6 +24,10 @@ fn sample() -> Collection {
     create.headers = vec![KeyValue::new("Cookie", "sid=cookie-secret")];
     create.body = Body::Json("{\n  \"qty\": 1\n}".into());
     let mut c = Collection::new("Shop API");
+    c.variables = vec![
+        EnvVar::new("page_size", "20"),
+        EnvVar::secret("partner_key", "collection-secret"),
+    ];
     c.items = vec![
         Item::Folder(Folder {
             name: "Orders".into(),
@@ -217,8 +221,12 @@ fn without_credential_store_secrets_are_reported_not_written() {
     );
     let c = sample();
     let notes = store.save_collection(&c).unwrap();
-    assert_eq!(notes.len(), 2, "{notes:?}");
-    assert!(notes.iter().all(|n| n.location == "Create order"));
+    let locations: Vec<&str> = notes.iter().map(|n| n.location.as_str()).collect();
+    assert_eq!(
+        locations,
+        ["Create order", "Create order", "Shop API / partner_key"],
+        "{notes:?}"
+    );
     let text = all_text(&store.collections_dir());
     assert!(!text.contains("very-secret-token") && !text.contains("cookie-secret"));
     assert!(

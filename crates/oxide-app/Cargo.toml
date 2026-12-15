@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 oxide-core.workspace = true
 oxide-http = { path = "../oxide-http" }
+oxide-storage = { path = "../oxide-storage" }
 gpui-kit = { version = "1.0.0", features = ["tree-sitter", "tree-sitter-html"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 futures-channel = "0.3"

@@ -22,7 +22,7 @@ use oxide_core::secrets::{put_secret, take_secrets};
 use serde::{Deserialize, Serialize};
 
 use crate::fsutil::{read_limited, slug, unique, write_if_changed};
-use crate::secret_store::{SecretStore, env_key, request_key};
+use crate::secret_store::{SecretError, SecretStore, collection_key, env_key, request_key};
 
 const FORMAT_VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -64,6 +64,8 @@ struct CollectionFile {
     name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    vars: Vec<EnvVarFile>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -224,12 +226,21 @@ impl FileStore {
         let mut files = HashSet::from([meta_path]);
         let mut seen_ids = HashSet::new();
         let items = self.load_items(dir, &meta.order, &mut files, &mut seen_ids, notes);
-        let mut t = self.tracked.lock().unwrap();
-        t.collection_dirs.insert(meta.id.clone(), dir.to_path_buf());
-        t.collection_files.insert(meta.id.clone(), files);
+        let variables = self.read_vars(
+            meta.vars,
+            |n| collection_key(&meta.id, n),
+            &dir.join("collection.toml"),
+            notes,
+        );
+        {
+            let mut t = self.tracked.lock().unwrap();
+            t.collection_dirs.insert(meta.id.clone(), dir.to_path_buf());
+            t.collection_files.insert(meta.id.clone(), files);
+        }
         Some(Collection {
             id: meta.id,
             name: meta.name,
+            variables,
             items,
         })
     }
@@ -319,7 +330,7 @@ impl FileStore {
                     path,
                     format!("secret `{slot}` of \"{}\" is not in this system's credential store; it is empty", file.name),
                 )),
-                Err(e) => notes.push(note(path, format!("secret `{slot}` of \"{}\" could not be read: {e}", file.name))),
+                Err(e) => notes.push(note(path, format!("secret `{slot}` of \"{}\" {}", file.name, not_read(&e)))),
             }
         }
         Ok(SavedRequest {
@@ -340,15 +351,30 @@ impl FileStore {
         let mut secret_keys = HashSet::new();
 
         let order = self.write_items(&dir, &c.items, &mut written, &mut secret_keys, &mut notes)?;
+        let mut var_keys = HashSet::new();
+        let vars = self.write_vars(
+            &c.variables,
+            |n| collection_key(&c.id, n),
+            &c.name,
+            &mut var_keys,
+            &mut notes,
+        );
+        let header = if c.variables.iter().any(|v| v.secret) {
+            "# Values of variables marked `secret` are kept in the OS credential store, not in this file.\n"
+        } else {
+            ""
+        };
         let meta = CollectionFile {
             format: FORMAT_VERSION,
             id: c.id.clone(),
             name: c.name.clone(),
             order,
+            vars,
         };
         let meta_path = dir.join("collection.toml");
-        write_toml(&meta_path, &meta, "")?;
+        write_toml(&meta_path, &meta, header)?;
         written.insert(meta_path);
+        self.forget_secrets_except("collection/", &HashSet::from([c.id.clone()]), &var_keys);
 
         // Remove what belonged to this collection and is gone now.
         let previous = self
@@ -361,11 +387,7 @@ impl FileStore {
         for stale in previous.difference(&written) {
             remove_file_and_empty_parents(stale, &dir);
         }
-        self.forget_secrets_except(
-            "request/",
-            &collection_request_ids(c),
-            &secret_keys,
-        );
+        self.forget_secrets_except("request/", &collection_request_ids(c), &secret_keys);
         Ok(notes)
     }
 
@@ -560,7 +582,94 @@ impl FileStore {
             let _ = std::fs::remove_dir(&dir);
         }
         self.forget_secrets_except("request/", &collection_request_ids(c), &HashSet::new());
+        self.forget_secrets_except(
+            "collection/",
+            &HashSet::from([c.id.clone()]),
+            &HashSet::new(),
+        );
         Ok(())
+    }
+
+    /// Variables from a file; secret values come from the credential store.
+    fn read_vars(
+        &self,
+        vars: Vec<EnvVarFile>,
+        key: impl Fn(&str) -> String,
+        path: &Path,
+        notes: &mut Vec<Note>,
+    ) -> Vec<EnvVar> {
+        vars.into_iter()
+            .map(|v| {
+                let value = if v.secret {
+                    let key = key(&v.name);
+                    match self.secrets.get(&key) {
+                        Ok(Some(value)) => {
+                            self.tracked.lock().unwrap().secrets.insert(key, value.clone());
+                            value
+                        }
+                        Ok(None) => {
+                            notes.push(note(
+                                path,
+                                format!("secret `{}` is not in this system's credential store; it is empty", v.name),
+                            ));
+                            String::new()
+                        }
+                        Err(e) => {
+                            notes.push(note(path, format!("secret `{}` {}", v.name, not_read(&e))));
+                            String::new()
+                        }
+                    }
+                } else {
+                    v.value.unwrap_or_default()
+                };
+                EnvVar {
+                    name: v.name,
+                    value,
+                    secret: v.secret,
+                    enabled: v.enabled,
+                }
+            })
+            .collect()
+    }
+
+    /// Variables for a file; secret values go to the credential store.
+    fn write_vars(
+        &self,
+        vars: &[EnvVar],
+        key: impl Fn(&str) -> String,
+        owner: &str,
+        keep: &mut HashSet<String>,
+        notes: &mut Vec<Note>,
+    ) -> Vec<EnvVarFile> {
+        vars.iter()
+            .map(|v| {
+                let value = if v.secret {
+                    let key = key(&v.name);
+                    if v.value.is_empty() {
+                        // nothing to store
+                    } else if self.store_secret(&key, &v.value) {
+                        keep.insert(key);
+                    } else {
+                        notes.push(Note {
+                            location: format!("{owner} / {}", v.name),
+                            message:
+                                "secret value was not saved: no credential store is available. \
+                                      It stays in memory until the app closes."
+                                    .into(),
+                        });
+                    }
+                    None
+                } else {
+                    Some(v.value.clone())
+                };
+                EnvVarFile {
+                    name: v.name.clone(),
+                    value,
+                    secret: v.secret,
+                    enabled: v.enabled,
+                }
+            })
+            .collect()
     }
 
     // ---- environments ----
@@ -595,43 +704,7 @@ impl FileStore {
                 name: file.name,
                 vars: Vec::new(),
             };
-            for v in file.vars {
-                let value = if v.secret {
-                    let key = env_key(&env.id, &v.name);
-                    match self.secrets.get(&key) {
-                        Ok(Some(value)) => {
-                            self.tracked
-                                .lock()
-                                .unwrap()
-                                .secrets
-                                .insert(key, value.clone());
-                            value
-                        }
-                        Ok(None) => {
-                            notes.push(note(
-                                &path,
-                                format!("secret `{}` is not in this system's credential store; it is empty", v.name),
-                            ));
-                            String::new()
-                        }
-                        Err(e) => {
-                            notes.push(note(
-                                &path,
-                                format!("secret `{}` could not be read: {e}", v.name),
-                            ));
-                            String::new()
-                        }
-                    }
-                } else {
-                    v.value.unwrap_or_default()
-                };
-                env.vars.push(EnvVar {
-                    name: v.name,
-                    value,
-                    secret: v.secret,
-                    enabled: v.enabled,
-                });
-            }
+            env.vars = self.read_vars(file.vars, |n| env_key(&env.id, n), &path, &mut notes);
             self.tracked
                 .lock()
                 .unwrap()
@@ -671,33 +744,13 @@ impl FileStore {
         };
         let mut notes = Vec::new();
         let mut keep = HashSet::new();
-        let mut vars = Vec::new();
-        for v in &env.vars {
-            let value = if v.secret {
-                let key = env_key(&env.id, &v.name);
-                if v.value.is_empty() || self.store_secret(&key, &v.value) {
-                    if !v.value.is_empty() {
-                        keep.insert(key);
-                    }
-                } else {
-                    notes.push(Note {
-                        location: format!("{} / {}", env.name, v.name),
-                        message: "secret value was not saved: no credential store is available. \
-                                  It stays in memory until the app closes."
-                            .into(),
-                    });
-                }
-                None
-            } else {
-                Some(v.value.clone())
-            };
-            vars.push(EnvVarFile {
-                name: v.name.clone(),
-                value,
-                secret: v.secret,
-                enabled: v.enabled,
-            });
-        }
+        let vars = self.write_vars(
+            &env.vars,
+            |n| env_key(&env.id, n),
+            &env.name,
+            &mut keep,
+            &mut notes,
+        );
         let file = EnvFile {
             format: FORMAT_VERSION,
             id: env.id.clone(),
@@ -733,6 +786,15 @@ fn collection_request_ids(c: &Collection) -> HashSet<String> {
         ids.insert(r.id.clone());
     });
     ids
+}
+
+/// Why a secret could not be loaded. Without a credential store the reason is
+/// the same for every secret and is reported once elsewhere, so keep it short.
+fn not_read(e: &SecretError) -> String {
+    match e {
+        SecretError::Unavailable(_) => "was not loaded: no OS credential store".into(),
+        other => format!("could not be read: {other}"),
+    }
 }
 
 fn note(path: &Path, message: impl ToString) -> Note {

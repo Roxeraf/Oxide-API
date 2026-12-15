@@ -1,5 +1,5 @@
-//! Request editor: headers, body, auth and settings. The method and URL live
-//! in the workspace's request bar.
+//! Request editor: query parameters, headers, body, auth and settings. The
+//! method and URL live in the tab's request bar.
 
 use std::time::Duration;
 
@@ -7,21 +7,25 @@ use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     checkbox::Checkbox,
     h_flex,
-    input::{Editor, EditorState, Input, InputState},
+    input::{Editor, EditorState, Input, InputEvent, InputState},
     tab::{Tab, TabBar},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use oxide_core::{ApiKeyLocation, Auth, Body, KeyValue, RequestSettings};
+use oxide_core::{ApiKeyLocation, Auth, Body, KeyValue, RequestSettings, RequestSpec};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RequestTab {
+enum Section {
+    Params,
     Headers,
     Body,
     Auth,
     Settings,
 }
+
+/// Emitted whenever the user changes anything in the panel.
+pub struct Edited;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BodyMode {
@@ -30,15 +34,17 @@ enum BodyMode {
     Xml,
     Text,
     Form,
+    Multipart,
 }
 
 impl BodyMode {
-    const ALL: [BodyMode; 5] = [
+    const ALL: [BodyMode; 6] = [
         BodyMode::None,
         BodyMode::Json,
         BodyMode::Xml,
         BodyMode::Text,
         BodyMode::Form,
+        BodyMode::Multipart,
     ];
     fn label(self) -> &'static str {
         match self {
@@ -47,6 +53,7 @@ impl BodyMode {
             BodyMode::Xml => "XML",
             BodyMode::Text => "Text",
             BodyMode::Form => "Form URL-encoded",
+            BodyMode::Multipart => "Multipart",
         }
     }
     fn language(self) -> &'static str {
@@ -84,7 +91,8 @@ impl AuthMode {
 }
 
 pub struct RequestPanel {
-    tab: RequestTab,
+    section: Section,
+    params: Entity<EditorState>,
     headers: Entity<EditorState>,
     body_mode: BodyMode,
     body: Entity<EditorState>,
@@ -98,10 +106,16 @@ pub struct RequestPanel {
     timeout_ms: Entity<InputState>,
     follow_redirects: bool,
     verify_tls: bool,
+    /// Settings without an editor here (max redirects, body limit) are kept as loaded.
+    base_settings: RequestSettings,
+    _subscriptions: Vec<Subscription>,
 }
+
+impl EventEmitter<Edited> for RequestPanel {}
 
 /// The parts of a request this panel owns.
 pub struct RequestParts {
+    pub query: Vec<KeyValue>,
     pub headers: Vec<KeyValue>,
     pub body: Body,
     pub auth: Auth,
@@ -117,6 +131,11 @@ impl RequestPanel {
                     "Accept: application/json\n# X-Disabled: lines starting with # are skipped",
                 )
         });
+        let params = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("plaintext")
+                .placeholder("page=1\n# limit=50  (lines starting with # are skipped)")
+        });
         let body = cx.new(|cx| EditorState::new(window, cx).language("json"));
         let input = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
@@ -128,26 +147,135 @@ impl RequestPanel {
                     .masked(true)
             })
         };
+        let bearer_token = secret("Token or {{variable}}", window, cx);
+        let basic_user = input("Username", window, cx);
+        let basic_pass = secret("Password or {{variable}}", window, cx);
+        let api_key_name = cx.new(|cx| InputState::new(window, cx).default_value("X-API-Key"));
+        let api_key_value = secret("Key value or {{variable}}", window, cx);
+        let timeout_ms = cx.new(|cx| InputState::new(window, cx).default_value("30000"));
+
+        let mut subscriptions = Vec::new();
+        for e in [&params, &headers, &body] {
+            subscriptions.push(cx.subscribe(e, |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.emit(Edited);
+                }
+            }));
+        }
+        for e in [
+            &bearer_token,
+            &basic_user,
+            &basic_pass,
+            &api_key_name,
+            &api_key_value,
+            &timeout_ms,
+        ] {
+            subscriptions.push(cx.subscribe(e, |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.emit(Edited);
+                }
+            }));
+        }
+
         Self {
-            tab: RequestTab::Headers,
+            section: Section::Params,
+            params,
             headers,
             body_mode: BodyMode::None,
             body,
             auth_mode: AuthMode::None,
-            bearer_token: secret("Token or {{variable}}", window, cx),
-            basic_user: input("Username", window, cx),
-            basic_pass: secret("Password", window, cx),
-            api_key_name: cx.new(|cx| InputState::new(window, cx).default_value("X-API-Key")),
-            api_key_value: secret("Key value", window, cx),
+            bearer_token,
+            basic_user,
+            basic_pass,
+            api_key_name,
+            api_key_value,
             api_key_in_query: false,
-            timeout_ms: cx.new(|cx| InputState::new(window, cx).default_value("30000")),
+            timeout_ms,
             follow_redirects: true,
             verify_tls: true,
+            base_settings: RequestSettings::default(),
+            _subscriptions: subscriptions,
         }
+    }
+
+    /// Replaces every field with the request's values (no `Edited` event).
+    pub fn load(&mut self, spec: &RequestSpec, window: &mut Window, cx: &mut Context<Self>) {
+        let set = |e: &Entity<InputState>, v: &str, window: &mut Window, cx: &mut Context<Self>| {
+            e.update(cx, |s, cx| s.set_value(v.to_string(), window, cx));
+        };
+        let set_editor =
+            |e: &Entity<EditorState>, v: String, window: &mut Window, cx: &mut Context<Self>| {
+                e.update(cx, |s, cx| s.set_value(v, window, cx));
+            };
+        set_editor(&self.params, kv_lines(&spec.query, "="), window, cx);
+        set_editor(&self.headers, kv_lines(&spec.headers, ": "), window, cx);
+        let (mode, text) = match &spec.body {
+            Body::None => (BodyMode::None, String::new()),
+            Body::Json(t) => (BodyMode::Json, t.clone()),
+            Body::Xml(t) => (BodyMode::Xml, t.clone()),
+            Body::Text(t) => (BodyMode::Text, t.clone()),
+            Body::FormUrlEncoded(kv) => (BodyMode::Form, kv_lines(kv, "=")),
+            Body::Multipart(kv) => (BodyMode::Multipart, kv_lines(kv, "=")),
+        };
+        self.body_mode = mode;
+        self.body.update(cx, |e, cx| {
+            e.set_highlighter(mode.language(), cx);
+            e.set_value(text, window, cx);
+        });
+        self.auth_mode = AuthMode::None;
+        match &spec.auth {
+            Auth::None => {}
+            Auth::Bearer { token } => {
+                self.auth_mode = AuthMode::Bearer;
+                set(&self.bearer_token, token, window, cx);
+            }
+            Auth::Basic { username, password } => {
+                self.auth_mode = AuthMode::Basic;
+                set(&self.basic_user, username, window, cx);
+                set(&self.basic_pass, password, window, cx);
+            }
+            Auth::ApiKey {
+                name,
+                value,
+                location,
+            } => {
+                self.auth_mode = AuthMode::ApiKey;
+                set(&self.api_key_name, name, window, cx);
+                set(&self.api_key_value, value, window, cx);
+                self.api_key_in_query = *location == ApiKeyLocation::Query;
+            }
+        }
+        set(
+            &self.timeout_ms,
+            &spec.settings.timeout.as_millis().to_string(),
+            window,
+            cx,
+        );
+        self.follow_redirects = spec.settings.follow_redirects;
+        self.verify_tls = spec.settings.verify_tls;
+        self.base_settings = spec.settings.clone();
+        self.section = if !spec.query.is_empty() {
+            Section::Params
+        } else if mode != BodyMode::None {
+            Section::Body
+        } else if !spec.headers.is_empty() {
+            Section::Headers
+        } else if self.auth_mode != AuthMode::None {
+            Section::Auth
+        } else {
+            Section::Params
+        };
+        cx.notify();
+    }
+
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        cx.emit(Edited);
+        cx.notify();
     }
 
     /// Collects the panel's fields, validating what can be validated locally.
     pub fn parts(&self, cx: &App) -> Result<RequestParts, String> {
+        let query = parse_kv_lines(&self.params.read(cx).value(), "Parameter")?;
         let headers = oxide_core::model::parse_header_lines(&self.headers.read(cx).value())
             .map_err(|e| e.to_string())?;
         let text = self.body.read(cx).value().to_string();
@@ -156,7 +284,8 @@ impl RequestPanel {
             BodyMode::Json => Body::Json(text),
             BodyMode::Xml => Body::Xml(text),
             BodyMode::Text => Body::Text(text),
-            BodyMode::Form => Body::FormUrlEncoded(parse_form_lines(&text)?),
+            BodyMode::Form => Body::FormUrlEncoded(parse_kv_lines(&text, "Form")?),
+            BodyMode::Multipart => Body::Multipart(parse_kv_lines(&text, "Multipart")?),
         };
         let val = |e: &Entity<InputState>| e.read(cx).value().to_string();
         let auth = match self.auth_mode {
@@ -188,9 +317,10 @@ impl RequestPanel {
             timeout: Duration::from_millis(timeout_ms),
             follow_redirects: self.follow_redirects,
             verify_tls: self.verify_tls,
-            ..RequestSettings::default()
+            ..self.base_settings.clone()
         };
         Ok(RequestParts {
+            query,
             headers,
             body,
             auth,
@@ -202,11 +332,22 @@ impl RequestPanel {
         self.body_mode = mode;
         self.body
             .update(cx, |e, cx| e.set_highlighter(mode.language(), cx));
-        cx.notify();
+        self.changed(cx);
     }
 
-    fn render_headers(&self) -> AnyElement {
-        Editor::new(&self.headers).h_full().into_any_element()
+    fn render_lines(editor: &Entity<EditorState>, hint: &'static str, cx: &App) -> AnyElement {
+        v_flex()
+            .size_full()
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(hint),
+            )
+            .child(div().flex_1().min_h_0().child(Editor::new(editor).h_full()))
+            .into_any_element()
     }
 
     fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -237,16 +378,12 @@ impl RequestPanel {
                     .text_color(muted)
                     .child("This request has no body.")
                     .into_any_element(),
-                BodyMode::Form => v_flex()
+                BodyMode::Form | BodyMode::Multipart => v_flex()
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        div()
-                            .px_3()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("One field per line: name=value"),
-                    )
+                    .child(div().px_3().text_xs().text_color(muted).child(
+                        "One text field per line: name=value. File fields are not supported yet.",
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -282,7 +419,7 @@ impl RequestPanel {
                     .children(AuthMode::ALL.iter().map(|m| Tab::new().label(m.label())))
                     .on_click(cx.listener(|this, ix: &usize, _, cx| {
                         this.auth_mode = AuthMode::ALL[*ix];
-                        cx.notify();
+                        this.changed(cx);
                     })),
             )
             .child(match self.auth_mode {
@@ -307,13 +444,14 @@ impl RequestPanel {
                             .checked(self.api_key_in_query)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.api_key_in_query = *checked;
-                                cx.notify();
+                                this.changed(cx);
                             })),
                     )
                     .into_any_element(),
             })
             .child(div().text_xs().text_color(muted).child(
-                "Credentials are kept in memory only (not saved to disk) and never written to logs.",
+                "Prefer {{variables}} from a secret environment variable. Values typed here are saved \
+                 to the OS credential store, never to collection files, history or logs.",
             ))
             .into_any_element()
     }
@@ -332,11 +470,11 @@ impl RequestPanel {
             )
             .child(
                 Checkbox::new("follow-redirects")
-                    .label("Follow redirects (max 10)")
+                    .label(format!("Follow redirects (max {})", self.base_settings.max_redirects))
                     .checked(self.follow_redirects)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.follow_redirects = *checked;
-                        cx.notify();
+                        this.changed(cx);
                     })),
             )
             .child(
@@ -345,7 +483,7 @@ impl RequestPanel {
                     .checked(self.verify_tls)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.verify_tls = *checked;
-                        cx.notify();
+                        this.changed(cx);
                     })),
             )
             .when(!self.verify_tls, |el| {
@@ -358,28 +496,61 @@ impl RequestPanel {
     }
 }
 
-fn parse_form_lines(text: &str) -> Result<Vec<KeyValue>, String> {
-    text.lines()
-        .enumerate()
-        .filter(|(_, l)| !l.trim().is_empty())
-        .map(|(ix, l)| {
-            let (n, v) = l
-                .split_once('=')
-                .ok_or_else(|| format!("Form line {}: expected name=value", ix + 1))?;
-            Ok(KeyValue::new(n.trim(), v.trim()))
-        })
-        .collect()
+/// `name=value` lines; empty lines are skipped, `#` lines are disabled entries.
+fn parse_kv_lines(text: &str, what: &str) -> Result<Vec<KeyValue>, String> {
+    let mut out = Vec::new();
+    for (ix, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (enabled, rest) = match trimmed.strip_prefix('#') {
+            Some(rest) => (false, rest.trim_start()),
+            None => (true, trimmed),
+        };
+        let Some((n, v)) = rest.split_once('=') else {
+            if !enabled {
+                continue; // a plain comment
+            }
+            return Err(format!("{what} line {}: expected name=value", ix + 1));
+        };
+        let mut kv = KeyValue::new(n.trim(), v.trim());
+        kv.enabled = enabled;
+        out.push(kv);
+    }
+    Ok(out)
+}
+
+fn kv_lines(list: &[KeyValue], sep: &str) -> String {
+    let mut out = String::new();
+    for kv in list {
+        if !kv.enabled {
+            out.push_str("# ");
+        }
+        out.push_str(&kv.name);
+        out.push_str(sep);
+        out.push_str(&kv.value);
+        out.push('\n');
+    }
+    out
 }
 
 impl Render for RequestPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
-        let tab_ix = self.tab as usize;
-        let content = match self.tab {
-            RequestTab::Headers => self.render_headers(),
-            RequestTab::Body => self.render_body(cx),
-            RequestTab::Auth => self.render_auth(cx),
-            RequestTab::Settings => self.render_settings(cx),
+        let tab_ix = self.section as usize;
+        let content = match self.section {
+            Section::Params => Self::render_lines(
+                &self.params,
+                "Query parameters, one per line: name=value. Appended to the URL's own query.",
+                cx,
+            ),
+            Section::Headers => {
+                Self::render_lines(&self.headers, "One header per line: Name: value", cx)
+            }
+            Section::Body => self.render_body(cx),
+            Section::Auth => self.render_auth(cx),
+            Section::Settings => self.render_settings(cx),
         };
         let body_label = match self.body_mode {
             BodyMode::None => "Body".to_string(),
@@ -403,6 +574,7 @@ impl Render for RequestPanel {
                             .underline()
                             .xsmall()
                             .selected_index(tab_ix)
+                            .child(Tab::new().label("Params"))
                             .child(Tab::new().label("Headers"))
                             .child(Tab::new().label(body_label))
                             .child(Tab::new().label(auth_label))
@@ -412,11 +584,12 @@ impl Render for RequestPanel {
                                 "Settings ⚠"
                             }))
                             .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                this.tab = match ix {
-                                    0 => RequestTab::Headers,
-                                    1 => RequestTab::Body,
-                                    2 => RequestTab::Auth,
-                                    _ => RequestTab::Settings,
+                                this.section = match ix {
+                                    0 => Section::Params,
+                                    1 => Section::Headers,
+                                    2 => Section::Body,
+                                    3 => Section::Auth,
+                                    _ => Section::Settings,
                                 };
                                 cx.notify();
                             })),
@@ -433,16 +606,24 @@ mod tests {
     use core::prelude::v1::test;
 
     #[test]
-    fn form_lines() {
-        let kv = parse_form_lines("a=1\n\n b = two words \nc=").unwrap();
+    fn kv_line_round_trip() {
+        let kv = parse_kv_lines(
+            "a=1\n\n b = two words \n# off=x\n# just a comment\nc=",
+            "Form",
+        )
+        .unwrap();
+        let mut off = KeyValue::new("off", "x");
+        off.enabled = false;
         assert_eq!(
             kv,
             vec![
                 KeyValue::new("a", "1"),
                 KeyValue::new("b", "two words"),
+                off,
                 KeyValue::new("c", "")
             ]
         );
-        assert!(parse_form_lines("novalue").is_err());
+        assert_eq!(parse_kv_lines(&kv_lines(&kv, "="), "Form").unwrap(), kv);
+        assert!(parse_kv_lines("novalue", "Form").is_err());
     }
 }

@@ -634,10 +634,15 @@ fn render_failure(error: &HttpError, target: Target, cx: &App) -> AnyElement {
     };
     let failed_ix = PIPELINE.iter().position(|p| *p == failed_at).unwrap_or(0);
     let cancelled = matches!(error.kind, oxide_http::FailureKind::Cancelled);
+    // Through a proxy the target host is resolved by the proxy, so nothing
+    // about DNS for the target is known here.
+    let proxied = matches!(error.kind, oxide_http::FailureKind::Proxy);
 
     let steps = PIPELINE.iter().enumerate().map(|(ix, phase)| {
         let (value, ok): (String, Option<bool>) = if cancelled {
             ("—".into(), None)
+        } else if *phase == Phase::Dns && proxied {
+            ("done by the proxy (not observed)".into(), None)
         } else if *phase == Phase::Dns && host_is_ip {
             ("not needed (IP address)".into(), None)
         } else if *phase == Phase::Tls && !https {

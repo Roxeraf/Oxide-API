@@ -19,8 +19,6 @@ pub struct ImportNote {
 #[derive(Debug, Clone)]
 pub struct CollectionImport {
     pub collection: Collection,
-    /// Collection-level variables, as an environment the user can activate.
-    pub variables: Option<Environment>,
     pub notes: Vec<ImportNote>,
 }
 
@@ -90,36 +88,30 @@ pub fn import_collection(json: &str) -> Result<CollectionImport, PostmanError> {
     let mut collection = Collection::new(name.clone());
     collection.items = convert_items(items, &root_path, root_auth.as_ref(), &mut ctx);
 
-    let variables = root
-        .get("variable")
-        .and_then(Value::as_array)
-        .filter(|v| !v.is_empty())
-        .map(|vars| {
-            let mut env = Environment::new(format!("{name} (collection variables)"));
-            for v in vars {
-                let key = v.get("key").map(s).unwrap_or_default();
-                if key.is_empty() {
-                    continue;
-                }
-                let mut var = EnvVar::new(key, v.get("value").map(s).unwrap_or_default());
-                var.enabled = !disabled(v);
-                var.secret = v.get("type").and_then(Value::as_str) == Some("secret");
-                env.vars.push(var);
+    if let Some(vars) = root.get("variable").and_then(Value::as_array) {
+        for v in vars {
+            let key = v.get("key").map(s).unwrap_or_default();
+            if key.is_empty() {
+                continue;
             }
+            let mut var = EnvVar::new(key, v.get("value").map(s).unwrap_or_default());
+            var.enabled = !disabled(v);
+            var.secret = v.get("type").and_then(Value::as_str) == Some("secret");
+            collection.variables.push(var);
+        }
+        if !collection.variables.is_empty() {
             ctx.note(
                 &root_path,
                 format!(
-                    "{} collection variable(s) imported as environment \"{}\"",
-                    env.vars.len(),
-                    env.name
+                    "{} collection variable(s) imported; an active environment's values take precedence",
+                    collection.variables.len()
                 ),
             );
-            env
-        });
+        }
+    }
 
     Ok(CollectionImport {
         collection,
-        variables,
         notes: ctx.notes,
     })
 }
@@ -585,9 +577,8 @@ mod tests {
             Body::Multipart(vec![KeyValue::new("note", "hi")])
         );
 
-        let env = r.variables.unwrap();
         assert_eq!(
-            env.vars,
+            r.collection.variables,
             vec![EnvVar::new("base_url", "https://api.shop.test")]
         );
 
@@ -610,7 +601,7 @@ mod tests {
         assert!(has("Orders / Upload: auth type \"oauth2\""), "{text:#?}");
         assert!(has("Orders / Upload: file field \"file\""), "{text:#?}");
         assert!(has("Orders / Upload: path variables (id)"), "{text:#?}");
-        assert!(has("collection variable(s) imported"), "{text:#?}");
+        assert!(has("collection variable(s) imported;"), "{text:#?}");
     }
 
     #[test]

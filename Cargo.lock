@@ -5141,6 +5141,7 @@ dependencies = [
  "gpui-kit",
  "oxide-core",
  "oxide-http",
+ "oxide-storage",
  "tokio",
  "tracing",
  "tracing-subscriber",

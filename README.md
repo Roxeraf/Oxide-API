@@ -4,11 +4,11 @@ A fast, local-first, native API client written in Rust. No account, no cloud,
 no telemetry. Oxide API focuses on the core job (send requests, understand
 responses, understand *why* a request failed) and aims to do it exceptionally well.
 
-> Status: early development (Phase 1, a working vertical slice). See
+> Status: early development (Phase 2, a usable client on Linux). See
 > [docs/CURRENT-STATE.md](docs/CURRENT-STATE.md) for exactly what works and what
 > does not.
 
-![GET request with formatted JSON](docs/screenshots/get-json-light.png)
+![Workspace with collections, environment variables and a JSON response](docs/screenshots/workspace-light.png)
 
 ## What works today
 
@@ -20,6 +20,11 @@ responses, understand *why* a request failed) and aims to do it exceptionally we
 - Pretty JSON with syntax highlighting; 100 MB responses without blocking the UI
 - Cancel running requests (Esc); copy and save responses
 - Failure diagnosis: which phase failed (DNS, TCP, TLS, …), why, and what to check
+- Request tabs; collections and folders saved as plain TOML files (one file per request, Git-friendly)
+- Environments and collection variables (`{{base_url}}`); secrets only in the OS credential store, never in files
+- History (SQLite) with retention limits; secrets stripped before storing
+- Import Postman collections (v2.0/v2.1) and environments with a report of what was not imported
+  (scripts are never imported or run); cURL import and copy as cURL
 
 ## Run
 
@@ -39,7 +44,13 @@ cargo run --release -p oxide-http --example test_server
 
 Then send `localhost:8787/json`, `localhost:8787/slow/3000` or `localhost:8787/json-large/900000`.
 
-Keyboard: `Ctrl+Enter` / `⌘↩` send · `Esc` cancel · `Ctrl+L` / `⌘L` focus URL.
+Keyboard (`⌘` on macOS): `Ctrl+Enter` send · `Esc` cancel · `Ctrl+L` focus URL ·
+`Ctrl+S` save · `Ctrl+T` new tab · `Ctrl+W` close tab.
+
+Data lives in the OS data directory (`~/.local/share/oxide-api`,
+`~/Library/Application Support/Oxide API`, `%APPDATA%\Oxide API`); override with
+`OXIDE_DATA_DIR`. Collections are under `collections/` and can be committed to Git.
+On Linux, secrets need a Secret Service (GNOME Keyring or KWallet).
 
 ## Test and benchmark
 
@@ -62,9 +73,10 @@ scripts/bench-startup.sh 10
 ## Repository layout
 
 ```
-crates/oxide-core   request model, {{variable}} resolution, formatting, line index (no I/O)
-crates/oxide-http   HTTP engine: cancellation, timeouts, redirects, phase timing, error classification
-crates/oxide-app    desktop UI (GPUI via gpui-kit)
+crates/oxide-core     request/collection model, {{variable}} resolution, formatting, cURL/Postman import (no I/O)
+crates/oxide-http     HTTP engine: cancellation, timeouts, redirects, phase timing, error classification
+crates/oxide-storage  TOML collection/environment files, OS credential store, SQLite history, settings
+crates/oxide-app      desktop UI (GPUI via gpui-kit)
 docs/               product, architecture, roadmap, performance, current state
 ```
 

@@ -49,6 +49,9 @@ impl Item {
 pub struct Collection {
     pub id: String,
     pub name: String,
+    /// Variables that apply to every request in the collection. An active
+    /// environment's variables take precedence over these.
+    pub variables: Vec<EnvVar>,
     pub items: Vec<Item>,
 }
 
@@ -57,6 +60,7 @@ impl Collection {
         Self {
             id: new_id(),
             name: name.into(),
+            variables: Vec::new(),
             items: Vec::new(),
         }
     }
@@ -86,6 +90,89 @@ impl Collection {
         let mut n = 0;
         self.for_each_request(|_, _| n += 1);
         n
+    }
+
+    /// The item at `path` (indices from the collection root down).
+    pub fn item(&self, path: &[usize]) -> Option<&Item> {
+        let (last, parents) = path.split_last()?;
+        self.children(parents)?.get(*last)
+    }
+
+    pub fn item_mut(&mut self, path: &[usize]) -> Option<&mut Item> {
+        let (last, parents) = path.split_last()?;
+        self.children_mut(parents)?.get_mut(*last)
+    }
+
+    /// The child list of the folder at `path`; the empty path is the root.
+    pub fn children(&self, path: &[usize]) -> Option<&Vec<Item>> {
+        let mut items = &self.items;
+        for ix in path {
+            match items.get(*ix)? {
+                Item::Folder(f) => items = &f.items,
+                Item::Request(_) => return None,
+            }
+        }
+        Some(items)
+    }
+
+    pub fn children_mut(&mut self, path: &[usize]) -> Option<&mut Vec<Item>> {
+        let mut items = &mut self.items;
+        for ix in path {
+            match items.get_mut(*ix)? {
+                Item::Folder(f) => items = &mut f.items,
+                Item::Request(_) => return None,
+            }
+        }
+        Some(items)
+    }
+
+    pub fn remove(&mut self, path: &[usize]) -> Option<Item> {
+        let (last, parents) = path.split_last()?;
+        let items = self.children_mut(parents)?;
+        (*last < items.len()).then(|| items.remove(*last))
+    }
+
+    /// Path of the request with this id.
+    pub fn find_request(&self, id: &str) -> Option<Vec<usize>> {
+        fn walk(items: &[Item], id: &str, path: &mut Vec<usize>) -> bool {
+            for (ix, item) in items.iter().enumerate() {
+                path.push(ix);
+                match item {
+                    Item::Request(r) if r.id == id => return true,
+                    Item::Folder(f) if walk(&f.items, id, path) => return true,
+                    _ => {}
+                }
+                path.pop();
+            }
+            false
+        }
+        let mut path = Vec::new();
+        walk(&self.items, id, &mut path).then_some(path)
+    }
+
+    pub fn request_mut(&mut self, id: &str) -> Option<&mut SavedRequest> {
+        let path = self.find_request(id)?;
+        match self.item_mut(&path)? {
+            Item::Request(r) => Some(r),
+            Item::Folder(_) => None,
+        }
+    }
+}
+
+impl Item {
+    /// A deep copy with fresh request ids.
+    pub fn duplicate(&self) -> Item {
+        match self {
+            Item::Request(r) => Item::Request(SavedRequest {
+                id: new_id(),
+                name: r.name.clone(),
+                spec: r.spec.clone(),
+            }),
+            Item::Folder(f) => Item::Folder(Folder {
+                name: f.name.clone(),
+                items: f.items.iter().map(Item::duplicate).collect(),
+            }),
+        }
     }
 }
 
@@ -142,15 +229,31 @@ impl Environment {
     /// The variables used for `{{substitution}}` (enabled ones only).
     pub fn variables(&self) -> Variables {
         let mut v = Variables::new();
-        for var in self.vars.iter().filter(|v| v.enabled) {
-            if var.secret {
-                v.set_secret(&var.name, &var.value);
-            } else {
-                v.set(&var.name, &var.value);
-            }
-        }
+        add_vars(&mut v, &self.vars);
         v
     }
+}
+
+fn add_vars(v: &mut Variables, vars: &[EnvVar]) {
+    for var in vars.iter().filter(|v| v.enabled) {
+        if var.secret {
+            v.set_secret(&var.name, &var.value);
+        } else {
+            v.set(&var.name, &var.value);
+        }
+    }
+}
+
+/// Variables for a request: the collection's, overridden by the environment's.
+pub fn layered_variables(collection: Option<&Collection>, env: Option<&Environment>) -> Variables {
+    let mut v = Variables::new();
+    if let Some(c) = collection {
+        add_vars(&mut v, &c.variables);
+    }
+    if let Some(e) = env {
+        add_vars(&mut v, &e.vars);
+    }
+    v
 }
 
 #[cfg(test)]
@@ -185,6 +288,32 @@ mod tests {
         c.for_each_request(|path, r| seen.push(format!("{}/{}", path.join("/"), r.name)));
         assert_eq!(seen, vec!["/root", "A/a1", "A/B/b1"]);
         assert_eq!(c.request_count(), 3);
+
+        let Item::Folder(a) = &c.items[1] else {
+            panic!()
+        };
+        let Item::Folder(b) = &a.items[1] else {
+            panic!()
+        };
+        let Item::Request(b1) = &b.items[0] else {
+            panic!()
+        };
+        let id = b1.id.clone();
+        assert_eq!(c.find_request(&id), Some(vec![1, 1, 0]));
+        assert_eq!(c.item(&[1, 1, 0]).unwrap().name(), "b1");
+        assert!(c.children(&[0]).is_none(), "a request has no children");
+        c.request_mut(&id).unwrap().name = "renamed".into();
+        let copy = c.item(&[1]).unwrap().duplicate();
+        c.items.push(copy);
+        assert_eq!(c.request_count(), 5);
+        assert_eq!(
+            c.find_request(&id),
+            Some(vec![1, 1, 0]),
+            "copies get new ids"
+        );
+        assert_eq!(c.remove(&[1, 1, 0]).unwrap().name(), "renamed");
+        assert_eq!(c.find_request(&id), None);
+        assert!(c.remove(&[9]).is_none());
     }
 
     #[test]
@@ -197,6 +326,22 @@ mod tests {
         e.vars.push(off);
         let v = e.variables();
         assert_eq!(v.get("base").unwrap().value, "http://a");
+        let mut c = Collection::new("C");
+        c.variables = vec![
+            EnvVar::new("base", "http://collection"),
+            EnvVar::new("page", "20"),
+        ];
+        let layered = layered_variables(Some(&c), Some(&e));
+        assert_eq!(
+            layered.get("base").unwrap().value,
+            "http://a",
+            "environment wins"
+        );
+        assert_eq!(layered.get("page").unwrap().value, "20");
+        assert_eq!(
+            layered_variables(Some(&c), None).get("base").unwrap().value,
+            "http://collection"
+        );
         assert!(v.get("token").unwrap().secret);
         assert!(v.get("off").is_none());
         assert_ne!(new_id(), new_id());

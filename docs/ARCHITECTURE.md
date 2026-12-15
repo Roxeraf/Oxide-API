@@ -3,19 +3,57 @@
 ## Crates
 
 ```
-oxide-core  ──►  oxide-http  ──►  oxide-app (desktop)
-   ▲                 ▲
-   └── future CLI / MCP server reuse both
+oxide-core ──► oxide-http ────┐
+     │                        ├──► oxide-app (desktop)
+     └──────► oxide-storage ──┘
+future CLI / MCP server reuse core, http and storage
 ```
 
 | Crate | Responsibility | Depends on UI? |
 |---|---|---|
-| `oxide-core` | Request model (`RequestSpec`), `{{variable}}` substitution with secret tracking, request resolution/validation, response formatting (JSON pretty printer, content detection), sparse line index | no, and no I/O |
+| `oxide-core` | Request model (`RequestSpec`), `{{variable}}` substitution with secret tracking, request resolution/validation, response formatting (JSON pretty printer, content detection), sparse line index, collection/environment model, variable layering, secret slots, cURL import/export, Postman v2.0/v2.1 import with a report of what was not imported | no, and no I/O |
 | `oxide-http` | `HttpEngine`: executes resolved requests on tokio with cancellation, total timeout, manual redirect handling, body size limit, phase measurement and failure classification | no |
-| `oxide-app` | GPUI desktop app: workspace, request editor, response viewer, virtualized large-text viewer | yes |
+| `oxide-storage` | TOML collection and environment files, OS credential store (`keyring`), SQLite history, `settings.toml` | no |
+| `oxide-app` | GPUI desktop app: workspace with request tabs, sidebar (collections tree, history), dialogs (save, move, environments, import), request editor, response viewer, virtualized large-text viewer | yes |
 
-`oxide-storage` (SQLite history, collection files) will be added in Phase 2
-when there is something to store. No crate exists for hypothetical needs.
+No crate exists for hypothetical needs.
+
+## Storage
+
+Data directory: `OXIDE_DATA_DIR`, else the OS data dir (`~/.local/share/oxide-api`,
+`~/Library/Application Support/Oxide API`, `%APPDATA%\Oxide API`).
+
+```
+collections/<slug>/collection.toml        format, id, name, order, collection variables
+collections/<slug>/<folder>/folder.toml   name, order
+collections/<slug>/<name>.request.toml    one request per file
+environments/<slug>.env.toml
+history.sqlite3
+settings.toml                             active environment, layout
+```
+
+- **Git-friendly:** one file per request, fixed key order, default values omitted,
+  files are only rewritten when their content changes (temp file + rename).
+- **No credentials in files.** Literal secrets (auth password/token/API-key value,
+  sensitive headers and query parameters, secret variables) are moved to the OS
+  credential store under service `dev.oxide.api` with keys
+  `request/<id>/<slot>`, `env/<id>/<var>`, `collection/<id>/<var>`. The file only
+  lists the slot names (`secrets = ["auth.token"]`) and a comment line. Values that
+  are pure `{{variable}}` references stay in the file. If no credential store is
+  available (e.g. Linux without Secret Service), secrets are *not* saved and the
+  user is told; they are never written to disk as a fallback.
+- **Safe with foreign files:** files are read with a size limit, unknown future
+  `format` versions are refused, duplicate ids are replaced, unreadable files are
+  reported and left untouched. Cleanup only deletes files this process has read or written.
+- **Variables:** collection variables are layered under the active environment
+  (environment wins). Substitution stays single-pass.
+- **History:** every send is recorded with environment, status/error, time and size.
+  Before storing, secrets are stripped with the same slot logic (`take_secrets`), and
+  bodies above 256 KiB are dropped (`redacted` column says what was removed).
+  Retention: 1000 entries, 30 days; pruning runs on every insert.
+- **Imports:** Postman scripts are never imported or executed; every dropped or
+  converted feature produces an `ImportNote` shown in an import report. Import
+  files are limited to 64 MB.
 
 ## Request lifecycle
 
@@ -96,13 +134,27 @@ sparse line index (every 32nd line start; 10 M lines ≈ 1.3 MB of index).
 - TLS verification is on by default; turning it off is per request, behind a
   checkbox with a visible warning, and marks the Settings tab with ⚠.
 - Logs (`OXIDE_LOG`, default `warn`) never contain headers, bodies or URLs with secrets.
-- Credentials typed in the UI are kept in memory only (nothing is persisted yet).
+- Credentials are persisted only in the OS credential store (see Storage);
+  collection files, environment files, history and logs never contain them.
 - Secret-bearing headers (`Authorization`, `Cookie`, API keys, values that used
-  secret variables) and URLs are marked `sensitive` in `ResolvedRequest` for
-  redaction in history/exports (Phase 2).
+  secret variables) and URLs are marked `sensitive` in `ResolvedRequest`.
+- When a request fails at a proxy, the diagnosis does not claim anything about
+  DNS for the target host (the proxy resolves it).
 - Header injection via variables is rejected (CR/LF/NUL).
 - Variables are substituted in a single pass, so values cannot trigger further lookups.
 - Response size is bounded (`max_body_bytes`), requests are always cancellable and time-bounded.
+
+## UI notes
+
+- `Workspace` owns tabs, the loaded library (`FileStore`, `History`, collections,
+  environments) and settings; storage I/O runs on background threads, the UI only
+  applies results.
+- `RequestTab` = request editor + response panel + in-flight state; it emits
+  `TabEvent`s (submit, changed, finished) and knows its origin (collection/request id).
+- Sidebar rows are a flat list built from the tree (`uniform_list`), so large
+  collections and history stay cheap to render.
+- gpui-component gotcha: a multi-line editor inside a dialog does not repaint the
+  dialog on its own; the form view observes the editor and calls `cx.notify()`.
 
 ## Conventions
 

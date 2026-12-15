@@ -6,9 +6,12 @@
 // gpui's derive macros refer to `gpui::...`; route them through the Kit.
 extern crate gpui_kit as gpui;
 
+mod dialogs;
 mod large_text;
 mod request_panel;
+mod request_tab;
 mod response_panel;
+mod sidebar;
 mod style;
 mod workspace;
 
@@ -19,7 +22,16 @@ use gpui_kit::*;
 
 actions!(
     oxide,
-    [SendRequest, CancelRequest, ToggleTheme, FocusUrl, Quit]
+    [
+        SendRequest,
+        CancelRequest,
+        ToggleTheme,
+        FocusUrl,
+        SaveRequest,
+        NewTab,
+        CloseTab,
+        Quit
+    ]
 );
 
 /// Process-wide services handed to views. No globals beyond this.
@@ -27,6 +39,8 @@ actions!(
 pub struct Services {
     pub runtime: tokio::runtime::Handle,
     pub engine: Arc<oxide_http::HttpEngine>,
+    /// Where collections, environments and history live (`OXIDE_DATA_DIR` overrides).
+    pub data_dir: Option<std::path::PathBuf>,
 }
 
 fn main() {
@@ -46,6 +60,7 @@ fn main() {
         engine: Arc::new(oxide_http::HttpEngine::new(
             oxide_http::EngineConfig::default(),
         )),
+        data_dir: oxide_storage::default_data_dir(),
     };
 
     gpui_kit::application()
@@ -101,16 +116,24 @@ fn bind_keys(cx: &mut App) {
     } else {
         "ctrl-l"
     };
-    let quit = if cfg!(target_os = "macos") {
-        "cmd-q"
-    } else {
-        "ctrl-q"
-    };
+    // `cmd` on macOS, `ctrl` elsewhere.
+    macro_rules! key {
+        ($k:literal) => {
+            if cfg!(target_os = "macos") {
+                concat!("cmd-", $k)
+            } else {
+                concat!("ctrl-", $k)
+            }
+        };
+    }
     cx.bind_keys([
         KeyBinding::new(send, SendRequest, None),
         KeyBinding::new("escape", CancelRequest, Some("Workspace")),
         KeyBinding::new(url, FocusUrl, None),
-        KeyBinding::new(quit, Quit, None),
+        KeyBinding::new(key!("s"), SaveRequest, None),
+        KeyBinding::new(key!("t"), NewTab, None),
+        KeyBinding::new(key!("w"), CloseTab, None),
+        KeyBinding::new(key!("q"), Quit, None),
     ]);
 }
 
