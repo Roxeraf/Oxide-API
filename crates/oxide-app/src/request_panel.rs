@@ -738,6 +738,34 @@ fn kv_lines(list: &[KeyValue], sep: &str) -> String {
     out
 }
 
+impl RequestPanel {
+    /// Shows a section by its tab position and focuses its editor, if it has one.
+    pub fn show_section(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let section = match ix {
+            0 => Section::Params,
+            1 => Section::Headers,
+            2 => Section::Body,
+            3 => Section::Auth,
+            4 => Section::Settings,
+            5 => Section::Docs,
+            6 if !self.examples.is_empty() => Section::Examples,
+            _ => return,
+        };
+        self.section = section;
+        match section {
+            Section::Params => self.params.update(cx, |e, cx| e.focus(window, cx)),
+            Section::Headers => self.headers.update(cx, |e, cx| e.focus(window, cx)),
+            Section::Body => match self.body_mode {
+                BodyMode::None => {}
+                BodyMode::Binary => self.body_file.update(cx, |e, cx| e.focus(window, cx)),
+                _ => self.body.update(cx, |e, cx| e.focus(window, cx)),
+            },
+            _ => {}
+        }
+        cx.notify();
+    }
+}
+
 impl Render for RequestPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;

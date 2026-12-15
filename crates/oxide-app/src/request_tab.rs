@@ -239,7 +239,7 @@ impl RequestTab {
         url.update(cx, |s, cx| s.focus(window, cx));
     }
 
-    fn mark_dirty(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn mark_dirty(&mut self, cx: &mut Context<Self>) {
         if !self.dirty {
             self.dirty = true;
             cx.emit(TabEvent::Changed);
@@ -433,23 +433,6 @@ impl RequestTab {
                 )
             })
             .child(div().flex_1().child(Input::new(&self.url).small()))
-            .child(
-                Button::new("copy-curl")
-                    .small()
-                    .ghost()
-                    .label("cURL")
-                    .tooltip("Copy as cURL ({{variables}} are not resolved)")
-                    .on_click(cx.listener(|this, _, window, cx| match this.effective_spec(cx) {
-                        Ok(spec) => {
-                            cx.write_to_clipboard(ClipboardItem::new_string(oxide_core::curl::export(&spec)));
-                            window.push_notification(
-                                Notification::info("Copied as cURL. {{variables}} are not resolved, so no secrets are copied."),
-                                cx,
-                            );
-                        }
-                        Err(e) => this.show_validation(Some(e), cx),
-                    })),
-            )
             .child(if running {
                 Button::new("cancel")
                     .small()
@@ -469,6 +452,38 @@ impl RequestTab {
                     })
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(TabEvent::Submit)))
             })
+            .child(
+                Button::new("copy-curl")
+                    .small()
+                    .ghost()
+                    .label("cURL")
+                    .tooltip("Copy as cURL ({{variables}} are not resolved)")
+                    .on_click(cx.listener(|this, _, window, cx| match this.effective_spec(cx) {
+                        Ok(spec) => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(oxide_core::curl::export(&spec)));
+                            window.push_notification(
+                                Notification::info("Copied as cURL. {{variables}} are not resolved, so no secrets are copied."),
+                                cx,
+                            );
+                        }
+                        Err(e) => this.show_validation(Some(e), cx),
+                    })),
+            )
+    }
+
+    /// Alt+1…7: shows a request editor section and focuses its editor.
+    pub fn show_request_section(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.request
+            .update(cx, |r, cx| r.show_section(ix, window, cx));
+    }
+
+    /// Alt+Shift+B/H/T: shows a response tab.
+    pub fn show_response_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.response.update(cx, |r, cx| r.show_tab(ix, cx));
+    }
+
+    pub fn copy_response_body(&mut self, cx: &mut Context<Self>) {
+        self.response.update(cx, |r, cx| r.copy_body(cx));
     }
 
     pub fn set_vertical(&mut self, vertical: bool, cx: &mut Context<Self>) {

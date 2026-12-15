@@ -425,7 +425,21 @@ impl ResponsePanel {
         }
     }
 
-    fn copy_body(&mut self, cx: &mut Context<Self>) {
+    /// Shows Body (0), Headers (1) or Timing (2) of a finished response.
+    pub fn show_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let State::Done(d) = &mut self.state {
+            d.tab = match ix {
+                0 => ResponseTab::Body,
+                1 => ResponseTab::Headers,
+                // Saved examples have no timing.
+                _ if d.example.is_some() => return,
+                _ => ResponseTab::Timing,
+            };
+            cx.notify();
+        }
+    }
+
+    pub fn copy_body(&mut self, cx: &mut Context<Self>) {
         if let Some(t) = self.current_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(t.to_string()));
             self.notice = Some("Copied to clipboard".into());
@@ -995,9 +1009,14 @@ impl Render for ResponsePanel {
                 .text_color(muted)
                 .child("Enter a URL and press Send")
                 .child(div().text_xs().child(if cfg!(target_os = "macos") {
-                    "⌘↩ send · Esc cancel · ⌘L focus URL · ⌘F search response"
+                    "⌘↩ send · Esc cancel · ⌘L focus URL · ⌘P find request"
                 } else {
-                    "Ctrl+Enter send · Esc cancel · Ctrl+L focus URL · Ctrl+F search response"
+                    "Ctrl+Enter send · Esc cancel · Ctrl+L focus URL · Ctrl+P find request"
+                }))
+                .child(div().text_xs().child(if cfg!(target_os = "macos") {
+                    "⌘/ all keyboard shortcuts"
+                } else {
+                    "Ctrl+/ all keyboard shortcuts"
                 }))
                 .into_any_element(),
             State::Running { .. } => v_flex()
