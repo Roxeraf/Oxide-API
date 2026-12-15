@@ -21,6 +21,7 @@ screenshots (and, for storage, by inspecting the files written).
 | Pretty JSON (token-preserving) with syntax highlighting, raw view | unit tests + UI |
 | Pretty XML (tags, attributes, text and entities copied verbatim; DTDs never interpreted), highlighted | unit tests + UI |
 | Search in responses up to 2 MB / 40k lines (Ctrl+F in the body: match count, next/previous, highlights) | UI |
+| Search in large responses (virtualized viewer): find bar, case toggle, Enter / Shift+Enter, match highlight, jumps to the line; first 100 000 matches kept | unit test + UI (96 MB JSON, 25 M lines) |
 | 96 MB JSON response displayed, UI responsive | UI + measurement |
 | Cancel (Esc or button), prompt abort | test + UI |
 | Total timeout with phase attribution; redirects (307 keeps body, 303 → GET, loop limit, credentials dropped cross-origin); body size limit | tests |
@@ -63,7 +64,7 @@ Test suite: 75 tests (`cargo test --workspace`), clippy clean.
 
 ## Missing (rest of Phase 2 and later)
 
-Search in very large bodies (virtualized viewer), JSON tree view,
+JSON tree view,
 multipart file fields, path variables (`:id`), global search across collections, settings screen,
 opening a collection directory from a Git checkout, OAuth 2.0.
 
@@ -76,7 +77,7 @@ opening a collection directory from a Git checkout, OAuth 2.0.
 - **Size/memory targets not met yet:** 54 MB binary (target 30 MB); idle RSS
   ~195 MB under software rendering (target 60 MB). See PERFORMANCE.md.
 - Large responses: the pretty view holds a full formatted copy (~2.4× the JSON size);
-  bodies above 2 MB / 40k lines use a read-only viewer without highlighting or search.
+  bodies above 2 MB / 40k lines use a read-only viewer without syntax highlighting.
 - TCP connect and TLS handshake are measured together ("connection setup").
 - Response size is the decoded size, not bytes on the wire.
 - HTTP/1 header name case is not preserved (lowercased by the HTTP stack).

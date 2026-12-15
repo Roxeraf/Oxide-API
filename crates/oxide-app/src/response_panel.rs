@@ -253,7 +253,7 @@ impl ResponsePanel {
         done.large_view = None;
         match (text, index) {
             (_, Some(index)) => {
-                done.large_view = Some(cx.new(|_| LargeTextView::new(index)));
+                done.large_view = Some(cx.new(|cx| LargeTextView::new(index, window, cx)));
                 self.editor.update(cx, |e, cx| e.set_value("", window, cx));
             }
             (Some(text), None) => {
@@ -495,7 +495,7 @@ impl ResponsePanel {
                     })
                     .when(d.large_view.is_some(), |el| {
                         el.child(div().px_3().py_1().text_xs().text_color(muted).child(
-                            "Large response: shown in the fast read-only viewer (no highlighting or in-place search).",
+                            "Large response: shown in the fast read-only viewer (no syntax highlighting).",
                         ))
                     })
                     .child(div().flex_1().min_h_0().child(body))

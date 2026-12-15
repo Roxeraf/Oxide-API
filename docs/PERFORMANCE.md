@@ -102,6 +102,22 @@ Scrolling the 25 M-line view with the mouse wheel stayed fluid (visual check onl
 The engine adds resolution, phase recording and manual redirect handling with
 no measurable cost at this resolution.
 
+### Search in a large response
+
+Pretty-printed `/json-large/900000` (96 MB JSON → ~230 MB text, 25 M lines),
+one full scan on a background thread. Measured in the dev build of the app
+(`OXIDE_LOG=info`); the scanning itself is done by `regex`/`memchr`, which the
+dev profile compiles with `opt-level = 2`, so release numbers should be similar
+but were not measured:
+
+| Query | Matches | Time |
+|---|---|---|
+| `"item-654321"`, ignore case | 1 | 236 ms |
+| `NESTED`, ignore case | 100 000 (limit reached) | 30 ms |
+| `NESTED`, match case | 0 | 34 ms |
+
+The UI stays responsive while searching; typing is debounced by 150 ms.
+
 ## Not yet measured
 
 Loading and filtering large collections (thousands of requests), history with
