@@ -180,9 +180,10 @@ pub enum Auth {
 
 /// Per-request transport settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RequestSettings {
     /// Total time allowed for the request including body download.
-    #[serde(with = "duration_ms")]
+    #[serde(rename = "timeout_ms", with = "duration_ms")]
     pub timeout: Duration,
     pub follow_redirects: bool,
     pub max_redirects: u32,

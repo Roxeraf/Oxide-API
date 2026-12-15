@@ -8,6 +8,7 @@ pub mod format;
 pub mod model;
 pub mod postman;
 pub mod resolve;
+pub mod secrets;
 pub mod text_index;
 pub mod vars;
 
