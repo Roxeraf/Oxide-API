@@ -7,6 +7,8 @@
 extern crate gpui_kit as gpui;
 
 mod auth_editor;
+mod command_palette;
+mod commands;
 mod dialogs;
 mod json_tree_view;
 mod large_text;
@@ -43,7 +45,18 @@ actions!(
         CopyResponseBody,
         ShowShortcuts,
         FilterUp,
-        FilterDown
+        FilterDown,
+        // Command palette and the commands only it (or a shortcut) reaches.
+        OpenPalette,
+        OpenCommands,
+        SwitchEnvironment,
+        SaveRequestAs,
+        Import,
+        CopyAsCurl,
+        EditEnvironments,
+        ExportAll,
+        NewCollection,
+        ClearHistory
     ]
 );
 
@@ -78,6 +91,8 @@ pub fn shortcut_list() -> Vec<(&'static str, &'static str, String)> {
         ("Request", "Cancel request", "Esc".into()),
         ("Request", "Focus URL", m("Mod+L")),
         ("Request", "Save request", m("Mod+S")),
+        ("Request", "Save request as…", m("Mod+Shift+S")),
+        ("Request", "Copy as cURL", m("Mod+Alt+C")),
         (
             "Request",
             "Params, Headers, Body, Auth, Settings, Docs, Examples",
@@ -104,6 +119,18 @@ pub fn shortcut_list() -> Vec<(&'static str, &'static str, String)> {
         ("Navigation", "Show or hide sidebar", m("Mod+B")),
         ("Navigation", "Side by side / stacked layout", m("Mod+\\")),
         ("Navigation", "Keyboard shortcuts", m("Mod+/")),
+        (
+            "Palette",
+            "Command palette: tabs, requests, history, commands",
+            m("Mod+K"),
+        ),
+        (
+            "Palette",
+            "Commands only (or type > in the palette)",
+            m("Mod+Shift+P"),
+        ),
+        ("Palette", "Switch environment", m("Mod+E")),
+        ("Palette", "Import Postman file or cURL", m("Mod+O")),
     ]
 }
 
@@ -227,6 +254,12 @@ fn bind_keys(cx: &mut App) {
         // Arrow keys move the selection in the sidebar while the filter is focused.
         KeyBinding::new("up", FilterUp, Some("SidebarFilter > Input")),
         KeyBinding::new("down", FilterDown, Some("SidebarFilter > Input")),
+        KeyBinding::new(key!("k"), OpenPalette, None),
+        KeyBinding::new(key!("shift-p"), OpenCommands, None),
+        KeyBinding::new(key!("e"), SwitchEnvironment, None),
+        KeyBinding::new(key!("shift-s"), SaveRequestAs, None),
+        KeyBinding::new(key!("o"), Import, None),
+        KeyBinding::new(key!("alt-c"), CopyAsCurl, None),
     ]);
     let tabs = [
         key!("1"),

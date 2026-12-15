@@ -200,7 +200,7 @@ fn history_rows(ws: &Workspace, filter: &str, cx: &App) -> Vec<Row> {
         .collect()
 }
 
-fn ago(ms: i64) -> String {
+pub(crate) fn ago(ms: i64) -> String {
     let s = (ms / 1000).max(0);
     match s {
         0..60 => "now".into(),
@@ -255,21 +255,7 @@ pub fn render(ws: &mut Workspace, _window: &mut Window, cx: &mut Context<Workspa
                     .label("+")
                     .tooltip("New collection")
                     .on_click(cx.listener(|this, _, window, cx| {
-                        let ws = cx.entity().downgrade();
-                        crate::dialogs::prompt_name(
-                            window,
-                            cx,
-                            "New collection",
-                            "My Collection",
-                            "Create",
-                            move |name, window, cx| {
-                                ws.update(cx, |this, cx| {
-                                    this.add_collection(Collection::new(name), window, cx)
-                                })
-                                .ok();
-                            },
-                        );
-                        let _ = this;
+                        this.prompt_new_collection(window, cx)
                     })),
             )
             .child(
@@ -292,18 +278,8 @@ pub fn render(ws: &mut Workspace, _window: &mut Window, cx: &mut Context<Workspa
                         .xsmall()
                         .label("Clear")
                         .tooltip("Delete all history entries")
-                        .on_click(cx.listener(|_, _, window, cx| {
-                            let ws = cx.entity().downgrade();
-                            crate::dialogs::confirm(
-                                window,
-                                cx,
-                                "Clear history?".into(),
-                                "All history entries are deleted from this computer.".into(),
-                                "Clear history",
-                                move |_, cx| {
-                                    ws.update(cx, |this, cx| this.delete_history(None, cx)).ok();
-                                },
-                            );
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_clear_history(window, cx)
                         })),
                 )
             },

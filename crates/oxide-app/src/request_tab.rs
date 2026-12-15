@@ -258,6 +258,23 @@ impl RequestTab {
     }
 
     /// The method shown in the tab strip.
+    /// Copies the request as a curl command. Variables stay as `{{name}}`,
+    /// so no environment secret reaches the clipboard.
+    pub fn copy_curl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.effective_spec(cx) {
+            Ok(spec) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(oxide_core::curl::export(&spec)));
+                window.push_notification(
+                    Notification::info(
+                        "Copied as cURL. {{variables}} are not resolved, so no secrets are copied.",
+                    ),
+                    cx,
+                );
+            }
+            Err(e) => self.show_validation(Some(e), cx),
+        }
+    }
+
     pub fn method_label(&self, cx: &App) -> SharedString {
         if self.method_name.as_ref() == CUSTOM {
             let v = self.custom_method.read(cx).value();
@@ -465,16 +482,7 @@ impl RequestTab {
                     .ghost()
                     .label("cURL")
                     .tooltip("Copy as cURL ({{variables}} are not resolved)")
-                    .on_click(cx.listener(|this, _, window, cx| match this.effective_spec(cx) {
-                        Ok(spec) => {
-                            cx.write_to_clipboard(ClipboardItem::new_string(oxide_core::curl::export(&spec)));
-                            window.push_notification(
-                                Notification::info("Copied as cURL. {{variables}} are not resolved, so no secrets are copied."),
-                                cx,
-                            );
-                        }
-                        Err(e) => this.show_validation(Some(e), cx),
-                    })),
+                    .on_click(cx.listener(|this, _, window, cx| this.copy_curl(window, cx))),
             )
     }
 
