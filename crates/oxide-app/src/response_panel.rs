@@ -189,6 +189,9 @@ pub struct ResponsePanel {
     state: State,
     editor: Entity<EditorState>,
     notice: Option<SharedString>,
+    /// Why the request cannot be sent; shown in the status line instead of
+    /// pushing the layout down under the URL.
+    validation: Option<SharedString>,
 }
 
 impl EventEmitter<SaveAsExample> for ResponsePanel {}
@@ -285,6 +288,7 @@ impl ResponsePanel {
             state: State::Empty,
             editor,
             notice: None,
+            validation: None,
         }
     }
 
@@ -480,16 +484,44 @@ impl ResponsePanel {
         .detach();
     }
 
+    pub fn set_validation(&mut self, message: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.validation != message {
+            self.validation = message;
+            cx.notify();
+        }
+    }
+
     fn render_status_line(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
+        // Same height as the request editor's tab row, so the lines align across the split.
         let row = h_flex()
-            .h(px(34.))
+            .h(px(32.))
+            .flex_none()
             .px_3()
             .gap_3()
             .text_sm()
             .border_b_1()
             .border_color(theme.border);
+        if let Some(msg) = &self.validation {
+            return row
+                .child(
+                    div()
+                        .text_color(style::failure(cx))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Cannot send"),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_color(theme.foreground)
+                        .child(msg.clone()),
+                )
+                .into_any_element();
+        }
         match &self.state {
             State::Empty => row
                 .text_color(muted)
