@@ -37,7 +37,7 @@ pub struct PreparedBody {
     /// Exact received bytes, kept only when `raw` is a lossy conversion or
     /// absent, so Save always writes what the server sent.
     original: Option<Arc<Vec<u8>>>,
-    /// Formatted body (currently JSON only).
+    /// Formatted body (JSON and XML).
     pub pretty: Option<Arc<str>>,
     /// Why formatting was not possible, e.g. a JSON syntax error.
     pub format_note: Option<String>,
@@ -72,6 +72,19 @@ impl PreparedBody {
                 match format::validate_json(&body) {
                     Ok(()) => prepared.pretty = Some(format::pretty_json(&body).into()),
                     Err(e) => prepared.format_note = Some(format!("Invalid JSON: {e}")),
+                }
+            }
+        }
+        if kind == BodyKind::Xml {
+            if resp.body_truncated {
+                prepared.format_note = Some("Body was truncated; showing raw text.".into());
+            } else {
+                match std::str::from_utf8(&body)
+                    .map_err(|e| e.to_string())
+                    .and_then(format::pretty_xml)
+                {
+                    Ok(p) => prepared.pretty = Some(p.into()),
+                    Err(e) => prepared.format_note = Some(e),
                 }
             }
         }
@@ -161,7 +174,8 @@ impl ResponsePanel {
         let editor = cx.new(|cx| {
             let mut e = EditorState::new(window, cx)
                 .language("json")
-                .soft_wrap(false);
+                .soft_wrap(false)
+                .searchable(true);
             e.set_readonly(true, cx);
             e
         });
@@ -741,9 +755,9 @@ impl Render for ResponsePanel {
                 .text_color(muted)
                 .child("Enter a URL and press Send")
                 .child(div().text_xs().child(if cfg!(target_os = "macos") {
-                    "⌘↩ send · Esc cancel · ⌘L focus URL"
+                    "⌘↩ send · Esc cancel · ⌘L focus URL · ⌘F search response"
                 } else {
-                    "Ctrl+Enter send · Esc cancel · Ctrl+L focus URL"
+                    "Ctrl+Enter send · Esc cancel · Ctrl+L focus URL · Ctrl+F search response"
                 }))
                 .into_any_element(),
             State::Running { .. } => v_flex()

@@ -13,3 +13,4 @@ thiserror.workspace = true
 url.workspace = true
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
+quick-xml = "0.41"

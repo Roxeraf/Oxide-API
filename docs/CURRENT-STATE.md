@@ -19,6 +19,8 @@ screenshots (and, for storage, by inspecting the files written).
 | Bearer, Basic, API key (header or query) auth | unit tests + engine test + UI (Bearer) |
 | Status, reason, time, size; response headers; timing tab | UI |
 | Pretty JSON (token-preserving) with syntax highlighting, raw view | unit tests + UI |
+| Pretty XML (tags, attributes, text and entities copied verbatim; DTDs never interpreted), highlighted | unit tests + UI |
+| Search in responses up to 2 MB / 40k lines (Ctrl+F in the body: match count, next/previous, highlights) | UI |
 | 96 MB JSON response displayed, UI responsive | UI + measurement |
 | Cancel (Esc or button), prompt abort | test + UI |
 | Total timeout with phase attribution; redirects (307 keeps body, 303 → GET, loop limit, credentials dropped cross-origin); body size limit | tests |
@@ -56,13 +58,13 @@ Test suite: 75 tests (`cargo test --workspace`), clippy clean.
 - Closing the window with the title-bar button asks like Ctrl+Q (no window manager in the headless session)
 - Classification of expired / not-yet-valid / hostname-mismatch / revoked
   certificates and resets: code paths exist, no test server for them yet
-- XML body sent with `application/xml`; XML responses are highlighted but not reformatted
+- XML highlighting uses the HTML grammar (no XML grammar is bundled)
 - Multipart body: text fields only; file fields from Postman are reported and dropped
 
 ## Missing (rest of Phase 2 and later)
 
-Response search for very large bodies, JSON tree view,
-XML formatting, multipart file fields, path variables (`:id`), global search across collections, settings screen,
+Search in very large bodies (virtualized viewer), JSON tree view,
+multipart file fields, path variables (`:id`), global search across collections, settings screen,
 opening a collection directory from a Git checkout, OAuth 2.0.
 
 ## Known limitations

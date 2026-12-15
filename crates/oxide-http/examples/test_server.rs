@@ -72,7 +72,7 @@ async fn main() {
             if n == 0 { Redirect::to("/json") } else { Redirect::to(&format!("/redirect/{}", n - 1)) }
         }))
         .route("/xml", get(|| async {
-            ([(header::CONTENT_TYPE, "application/xml")], "<order id=\"1042\"><status>shipped</status></order>")
+            ([(header::CONTENT_TYPE, "application/xml")], "<?xml version=\"1.0\" encoding=\"UTF-8\"?><order id=\"1042\"><status>shipped</status><customer><name>Ada Lovelace</name><email>ada@example.com</email></customer><items><item sku=\"OX-1\" qty=\"2\"/><item sku=\"OX-7\" qty=\"1\"/></items><note><![CDATA[Leave at <door>]]></note><total currency=\"EUR\">129.90</total></order>")
         }));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await

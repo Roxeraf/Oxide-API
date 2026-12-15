@@ -23,8 +23,9 @@ impl BodyKind {
     pub fn language(self) -> &'static str {
         match self {
             BodyKind::Json => "json",
-            BodyKind::Xml => "xml",
-            BodyKind::Html => "html",
+            // No XML grammar is bundled; the HTML grammar covers tags,
+            // attributes, comments and CDATA well enough for display.
+            BodyKind::Xml | BodyKind::Html => "html",
             _ => "plaintext",
         }
     }
@@ -89,6 +90,149 @@ pub fn validate_json(body: &[u8]) -> Result<(), String> {
     serde_json::from_slice::<IgnoredAny>(body)
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// Pretty prints XML with two-space indentation.
+///
+/// Tags, attributes, text and entity references are copied verbatim (no
+/// unescaping, no attribute reordering); only whitespace between elements is
+/// changed. Elements that contain only text stay on one line. Whitespace-only
+/// text between elements is dropped; in mixed content the text is moved to its
+/// own line, so the raw view remains the reference for exact whitespace.
+///
+/// DTDs are copied, never interpreted: no entity expansion, nothing is fetched.
+pub fn pretty_xml(body: &str) -> Result<String, String> {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    let mut reader = Reader::from_str(body);
+    reader.config_mut().trim_text(false);
+    reader.config_mut().check_end_names = true;
+
+    let mut out = String::with_capacity(body.len() + body.len() / 4);
+    // Per open element: whether it has child nodes on their own lines.
+    let mut stack: Vec<bool> = Vec::new();
+    // The last thing written was a start tag or inline text of the current element.
+    let mut inline = false;
+
+    fn line(out: &mut String, depth: usize) {
+        // Text before a child on a new line (mixed content) loses its
+        // trailing whitespace, so formatting twice gives the same result.
+        out.truncate(out.trim_end().len());
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        for _ in 0..depth {
+            out.push_str("  ");
+        }
+    }
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| format!("Invalid XML at byte {}: {e}", reader.error_position()))?;
+        // A child node on its own line: the parent is no longer text-only.
+        let block = |out: &mut String, stack: &mut Vec<bool>| {
+            if let Some(has_children) = stack.last_mut() {
+                *has_children = true;
+            }
+            line(out, stack.len());
+        };
+        match event {
+            Event::Eof => break,
+            Event::Start(e) => {
+                block(&mut out, &mut stack);
+                out.push('<');
+                out.push_str(&text(&e));
+                out.push('>');
+                stack.push(false);
+                inline = true;
+            }
+            Event::End(e) => {
+                let has_children = stack.pop().unwrap_or(false);
+                if has_children || !inline {
+                    line(&mut out, stack.len());
+                }
+                out.push_str("</");
+                out.push_str(&text(&e));
+                out.push('>');
+                inline = false;
+            }
+            Event::Empty(e) => {
+                block(&mut out, &mut stack);
+                out.push('<');
+                out.push_str(&text(&e));
+                out.push_str("/>");
+                inline = false;
+            }
+            Event::Text(e) => {
+                let t = text(&e);
+                if t.trim().is_empty() {
+                    continue;
+                }
+                let only_text_so_far = inline && stack.last() == Some(&false);
+                if only_text_so_far {
+                    out.push_str(&t);
+                } else {
+                    block(&mut out, &mut stack);
+                    out.push_str(t.trim());
+                    inline = false;
+                }
+            }
+            Event::GeneralRef(e) => {
+                let only_text_so_far = inline && stack.last() == Some(&false);
+                if !only_text_so_far {
+                    block(&mut out, &mut stack);
+                    inline = false;
+                }
+                out.push('&');
+                out.push_str(&text(&e));
+                out.push(';');
+            }
+            Event::CData(e) => {
+                block(&mut out, &mut stack);
+                out.push_str("<![CDATA[");
+                out.push_str(&text(&e));
+                out.push_str("]]>");
+                inline = false;
+            }
+            Event::Comment(e) => {
+                block(&mut out, &mut stack);
+                out.push_str("<!--");
+                out.push_str(&text(&e));
+                out.push_str("-->");
+                inline = false;
+            }
+            Event::Decl(e) => {
+                block(&mut out, &mut stack);
+                out.push_str("<?");
+                out.push_str(&text(&e));
+                out.push_str("?>");
+            }
+            Event::PI(e) => {
+                block(&mut out, &mut stack);
+                out.push_str("<?");
+                out.push_str(&text(&e));
+                out.push_str("?>");
+                inline = false;
+            }
+            Event::DocType(e) => {
+                block(&mut out, &mut stack);
+                out.push_str("<!DOCTYPE ");
+                out.push_str(text(&e).trim_start());
+                out.push('>');
+            }
+        }
+    }
+    if !stack.is_empty() {
+        return Err(format!(
+            "Invalid XML: {} element(s) not closed",
+            stack.len()
+        ));
+    }
+    out.push('\n');
+    Ok(out)
 }
 
 /// Pretty prints JSON with two-space indentation, preserving tokens verbatim.
@@ -336,5 +480,52 @@ mod tests {
         assert_eq!(human_duration(Duration::from_micros(2500)), "2.5 ms");
         assert_eq!(human_duration(Duration::from_millis(120)), "120 ms");
         assert_eq!(human_duration(Duration::from_millis(1240)), "1.24 s");
+    }
+
+    #[test]
+    fn xml_pretty_keeps_tokens_and_indents() {
+        let input = r#"<?xml version="1.0"?><!-- c --><orders count="2"><order id="1" note="a &amp; b"><sku>OX-1</sku><qty>2</qty><empty/></order><order id="2"><![CDATA[<raw>]]></order><p>Hello <b>you</b> &amp; me</p></orders>"#;
+        let out = pretty_xml(input).unwrap();
+        assert_eq!(
+            out,
+            r#"<?xml version="1.0"?>
+<!-- c -->
+<orders count="2">
+  <order id="1" note="a &amp; b">
+    <sku>OX-1</sku>
+    <qty>2</qty>
+    <empty/>
+  </order>
+  <order id="2">
+    <![CDATA[<raw>]]>
+  </order>
+  <p>Hello
+    <b>you</b>
+    &amp;
+    me
+  </p>
+</orders>
+"#
+        );
+        // Already formatted input is stable.
+        assert_eq!(pretty_xml(&out).unwrap(), out);
+    }
+
+    #[test]
+    fn xml_errors_are_reported() {
+        assert!(
+            pretty_xml("<a><b></a>")
+                .unwrap_err()
+                .contains("Invalid XML")
+        );
+        assert!(pretty_xml("<a>").unwrap_err().contains("not closed"));
+    }
+
+    #[test]
+    fn xml_doctype_is_not_expanded() {
+        let input = r#"<!DOCTYPE r [<!ENTITY x SYSTEM "file:///etc/passwd">]><r>&x;</r>"#;
+        let out = pretty_xml(input).unwrap();
+        assert!(out.contains("<r>&x;</r>"), "{out}");
+        assert!(!out.contains("root:"), "nothing is read");
     }
 }
