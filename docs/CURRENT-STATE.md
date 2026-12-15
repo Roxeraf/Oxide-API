@@ -31,6 +31,7 @@ screenshots (and, for storage, by inspecting the files written).
 | Area | How verified |
 |---|---|
 | Request tabs: new (Ctrl+T), close (Ctrl+W, asks when unsaved), dirty marker, reopen focuses the existing tab | UI |
+| Quit (Ctrl+Q) asks when tabs have unsaved changes | UI |
 | Save (Ctrl+S): updates the saved request, or asks for name and collection (existing or new) | UI + files |
 | Collections as TOML files (one file per request, folders, deterministic order) | tests (round trip, rename, move, delete cleanup) + files |
 | Sidebar tree with filter, collapse, context menu: open, copy as cURL, rename, duplicate, move, delete, new request/folder, collection variables, reveal in file manager | UI + files (rename, duplicate, delete, variables); tests (move) |
@@ -50,6 +51,7 @@ Test suite: 71 tests (`cargo test --workspace`), clippy clean.
 - Copy response / copy as cURL (clipboard content not read back headlessly)
 - Save response and "Browse…" in the import dialog (native file dialogs not exercised headlessly)
 - "Reveal in file manager"
+- Closing the window with the title-bar button asks like Ctrl+Q (no window manager in the headless session)
 - Classification of expired / not-yet-valid / hostname-mismatch / revoked
   certificates and resets: code paths exist, no test server for them yet
 - XML body sent with `application/xml`; XML responses are highlighted but not reformatted
@@ -58,8 +60,7 @@ Test suite: 71 tests (`cargo test --workspace`), clippy clean.
 ## Missing (rest of Phase 2 and later)
 
 Export (native and Postman), response search for very large bodies, JSON tree view,
-XML formatting, multipart file fields, path variables (`:id`), unsaved-changes prompt
-when quitting with dirty tabs, global search across collections, settings screen,
+XML formatting, multipart file fields, path variables (`:id`), global search across collections, settings screen,
 opening a collection directory from a Git checkout, OAuth 2.0.
 
 ## Known limitations
@@ -102,4 +103,4 @@ Local test server: `cargo run --release -p oxide-http --example test_server` (po
 ## Next concrete step
 
 Verify on macOS (Apple Silicon) and Windows. Then: export (native + Postman),
-quit prompt for unsaved tabs, response search / JSON tree / XML formatting.
+response search / JSON tree / XML formatting.

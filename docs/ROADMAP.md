@@ -8,7 +8,7 @@ URL + method → send → response with formatted JSON, status, time, size; canc
 
 ## Phase 2 – Usable API client (in progress)
 Done (see CURRENT-STATE for how each was verified):
-- ✅ Request tabs, save/dirty state, keyboard shortcuts
+- ✅ Request tabs, save/dirty state, keyboard shortcuts, quit prompt for unsaved tabs
 - ✅ Query parameter editor (lines, `#` disables)
 - ✅ Environments with editor and selector; collection variables layered under them; secrets in the OS credential store
 - ✅ `oxide-storage`: collections as TOML files (one file per request, deterministic, no secrets), folders, rename/duplicate/move/delete
@@ -18,11 +18,10 @@ Done (see CURRENT-STATE for how each was verified):
 
 Open:
 1. Export: native (zip/dir) and Postman v2.1
-2. Quit prompt for unsaved tabs
-3. Response search, JSON tree view, XML formatting (quick-xml)
-4. Multipart file fields, path variables (`:id`)
-5. Global search across collections and history; open a collection directory from a Git checkout
-6. Verify on macOS (Apple Silicon) and Windows
+2. Response search, JSON tree view, XML formatting (quick-xml)
+3. Multipart file fields, path variables (`:id`)
+4. Global search across collections and history; open a collection directory from a Git checkout
+5. Verify on macOS (Apple Silicon) and Windows
 
 ## Phase 3 – Professional diagnostics
 Separate TCP connect and TLS handshake timing, certificate inspection (chain, SANs,

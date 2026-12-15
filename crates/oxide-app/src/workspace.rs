@@ -26,8 +26,8 @@ use oxide_storage::{FileStore, History, HistoryEntry, HistoryLimits, KeyringStor
 
 use crate::request_tab::{Origin, RequestTab, TabEvent};
 use crate::{
-    CancelRequest, CloseTab, FocusUrl, NewTab, SaveRequest, SendRequest, Services, ToggleTheme,
-    style,
+    CancelRequest, CloseTab, FocusUrl, NewTab, Quit, SaveRequest, SendRequest, Services,
+    ToggleTheme, style,
 };
 
 pub const NO_ENVIRONMENT: &str = "No environment";
@@ -193,6 +193,13 @@ impl Workspace {
         if let Some(tab) = this.tabs.first() {
             RequestTab::focus_url(tab, window, cx);
         }
+        // Closing the window with unsaved tabs asks first (single-window app,
+        // so closing the window quits).
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| !this.confirm_quit(window, cx))
+                .unwrap_or(true)
+        });
 
         match this.services.data_dir.clone() {
             Some(dir) => {
@@ -356,6 +363,34 @@ impl Workspace {
         } else {
             self.remove_tab(ix, window, cx);
         }
+    }
+
+    /// Quits, or asks first when tabs have unsaved changes. Returns whether a
+    /// confirmation was opened (and quitting is therefore deferred).
+    fn confirm_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let unsaved: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| t.read(cx).dirty)
+            .map(|t| t.read(cx).name.to_string())
+            .collect();
+        if unsaved.is_empty() {
+            return false;
+        }
+        let (title, detail) = match unsaved.len() {
+            1 => (
+                format!("Quit without saving \"{}\"?", unsaved[0]),
+                "Your changes to this request will be lost.".to_string(),
+            ),
+            n => (
+                format!("Quit without saving {n} requests?"),
+                format!("Changes will be lost in: {}", unsaved.join(", ")),
+            ),
+        };
+        crate::dialogs::confirm(window, cx, title, detail, "Quit without saving", |_, cx| {
+            cx.quit()
+        });
+        true
     }
 
     fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -938,6 +973,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {
                 this.new_tab(window, cx);
                 this.activate(this.tabs.len() - 1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Quit, window, cx| {
+                if !this.confirm_quit(window, cx) {
+                    cx.quit();
+                }
             }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 let ix = this.active;
