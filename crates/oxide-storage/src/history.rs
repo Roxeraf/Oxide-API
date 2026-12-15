@@ -180,12 +180,13 @@ impl History {
             .into_iter()
             .map(|(slot, _)| slot)
             .collect();
+        // Documentation is not part of what was sent.
+        spec.description.clear();
         let body_len = match &spec.body {
             Body::None => 0,
-            Body::Json(s) | Body::Xml(s) | Body::Text(s) => s.len(),
-            Body::FormUrlEncoded(kv) | Body::Multipart(kv) => {
-                kv.iter().map(|k| k.name.len() + k.value.len()).sum()
-            }
+            Body::Json(s) | Body::Xml(s) | Body::Text(s) | Body::Binary(s) => s.len(),
+            Body::FormUrlEncoded(kv) => kv.iter().map(|k| k.name.len() + k.value.len()).sum(),
+            Body::Multipart(fields) => fields.iter().map(|f| f.name.len() + f.value.len()).sum(),
         };
         if body_len > self.limits.max_body_bytes {
             spec.body = Body::None;

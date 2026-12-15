@@ -10,9 +10,12 @@
 
 mod engine;
 mod error;
+mod files;
+mod oauth2;
 mod probe;
 
 pub use engine::{EngineConfig, HttpEngine, HttpResponse, RedirectHop, Timing};
 pub use error::{FailureKind, HttpError, Phase};
+pub use oauth2::{AccessToken, TokenCache, TokenStatus};
 pub use probe::DnsError;
 pub use tokio_util::sync::CancellationToken;

@@ -1,9 +1,10 @@
 //! Collections and environments as plain TOML files.
 //!
 //! ```text
-//! <root>/collections/<collection>/collection.toml       id, name, order
+//! <root>/collections/<collection>/collection.toml       id, name, auth, description, order
 //! <root>/collections/<collection>/<request>.request.toml
-//! <root>/collections/<collection>/<folder>/folder.toml   name, order
+//! <root>/collections/<collection>/<request>.examples.toml  saved example responses
+//! <root>/collections/<collection>/<folder>/folder.toml   id, name, auth, description, order
 //! <root>/environments/<environment>.env.toml
 //! ```
 //!
@@ -16,17 +17,24 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use oxide_core::collection::{Collection, EnvVar, Environment, Folder, Item, SavedRequest, new_id};
+use oxide_core::collection::{
+    Collection, EnvVar, Environment, Example, Folder, Item, SavedRequest, new_id,
+};
 use oxide_core::model::{Auth, Body, KeyValue, Method, RequestSettings, RequestSpec};
-use oxide_core::secrets::{put_secret, take_secrets};
+use oxide_core::secrets::{put_auth_secret, put_secret, take_auth_secrets, take_secrets};
 use serde::{Deserialize, Serialize};
 
 use crate::fsutil::{read_limited, slug, unique, write_if_changed};
-use crate::secret_store::{SecretError, SecretStore, collection_key, env_key, request_key};
+use crate::secret_store::{
+    SecretError, SecretStore, auth_key, collection_key, env_key, request_key,
+};
 
 const FORMAT_VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const REQUEST_SUFFIX: &str = ".request.toml";
+const EXAMPLES_SUFFIX: &str = ".examples.toml";
+const COLLECTION_AUTH: &str = "collection-auth";
+const FOLDER_AUTH: &str = "folder-auth";
 const ENV_SUFFIX: &str = ".env.toml";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,17 +70,46 @@ struct CollectionFile {
     format: u32,
     id: String,
     name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    description: String,
+    /// Auth slots whose values are in the OS credential store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    secrets: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     order: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     vars: Vec<EnvVarFile>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    auth: Auth,
+}
+
+fn inherit() -> Auth {
+    Auth::Inherit
+}
+fn is_inherit(a: &Auth) -> bool {
+    *a == Auth::Inherit
 }
 
 #[derive(Serialize, Deserialize)]
 struct FolderFile {
+    /// Missing in files written before folders had auth; assigned on load.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    id: String,
     name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    secrets: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     order: Vec<String>,
+    #[serde(default = "inherit", skip_serializing_if = "is_inherit")]
+    auth: Auth,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ExamplesFile {
+    #[serde(default)]
+    example: Vec<Example>,
 }
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
@@ -85,6 +122,8 @@ struct RequestFile {
     name: String,
     method: Method,
     url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    description: String,
     /// Slots whose values are in the OS credential store.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     secrets: Vec<String>,
@@ -140,6 +179,8 @@ struct Tracked {
     collection_dirs: HashMap<String, PathBuf>,
     /// Collection id -> files this process read or wrote for it.
     collection_files: HashMap<String, HashSet<PathBuf>>,
+    /// Collection id -> ids of its folders (for their credential-store entries).
+    collection_folders: HashMap<String, HashSet<String>>,
     /// Environment id -> its file.
     env_files: HashMap<String, PathBuf>,
     /// Credential store entries known to exist, with their values.
@@ -234,14 +275,27 @@ impl FileStore {
             &dir.join("collection.toml"),
             notes,
         );
+        let mut auth = meta.auth;
+        self.read_auth_secrets(
+            &mut auth,
+            &meta.secrets,
+            COLLECTION_AUTH,
+            &meta.id,
+            &dir.join("collection.toml"),
+            notes,
+        );
         {
             let mut t = self.tracked.lock().unwrap();
             t.collection_dirs.insert(meta.id.clone(), dir.to_path_buf());
             t.collection_files.insert(meta.id.clone(), files);
+            t.collection_folders
+                .insert(meta.id.clone(), folder_ids(&items));
         }
         Some(Collection {
             id: meta.id,
             name: meta.name,
+            auth,
+            description: meta.description,
             variables,
             items,
         })
@@ -287,6 +341,14 @@ impl FileStore {
                             notes.push(note(&path, "duplicate request id; a new id was assigned"));
                             req.id = new_id();
                         }
+                        let examples_path = examples_path(&path);
+                        if examples_path.is_file() {
+                            match read_toml::<ExamplesFile>(&examples_path) {
+                                Ok(f) => req.examples = f.example,
+                                Err(e) => notes.push(note(&examples_path, e)),
+                            }
+                            files.insert(examples_path);
+                        }
                         files.insert(path);
                         items.push(Item::Request(req));
                     }
@@ -296,10 +358,27 @@ impl FileStore {
                 let meta_path = path.join("folder.toml");
                 match read_toml::<FolderFile>(&meta_path) {
                     Ok(meta) => {
+                        let id = if meta.id.is_empty() || !seen_ids.insert(meta.id.clone()) {
+                            new_id()
+                        } else {
+                            meta.id
+                        };
+                        let mut auth = meta.auth;
+                        self.read_auth_secrets(
+                            &mut auth,
+                            &meta.secrets,
+                            FOLDER_AUTH,
+                            &id,
+                            &meta_path,
+                            notes,
+                        );
                         files.insert(meta_path);
                         let children = self.load_items(&path, &meta.order, files, seen_ids, notes);
                         items.push(Item::Folder(Folder {
+                            id,
                             name: meta.name,
+                            auth,
+                            description: meta.description,
                             items: children,
                         }));
                     }
@@ -314,6 +393,7 @@ impl FileStore {
         let file: RequestFile = read_toml(path)?;
         let mut spec = RequestSpec {
             method: file.method,
+            description: file.description,
             url: file.url,
             path_vars: file.path_vars,
             query: file.query,
@@ -340,7 +420,67 @@ impl FileStore {
             id: file.id,
             name: file.name,
             spec,
+            examples: Vec::new(),
         })
+    }
+
+    /// Puts auth secrets of a collection or folder back from the credential store.
+    fn read_auth_secrets(
+        &self,
+        auth: &mut Auth,
+        slots: &[String],
+        owner: &str,
+        id: &str,
+        path: &Path,
+        notes: &mut Vec<Note>,
+    ) {
+        for slot in slots {
+            let key = auth_key(owner, id, slot);
+            match self.secrets.get(&key) {
+                Ok(Some(value)) => {
+                    put_auth_secret(auth, slot, value.clone());
+                    self.tracked.lock().unwrap().secrets.insert(key, value);
+                }
+                Ok(None) => notes.push(note(
+                    path,
+                    format!(
+                        "secret `{slot}` is not in this system's credential store; it is empty"
+                    ),
+                )),
+                Err(e) => notes.push(note(path, format!("secret `{slot}` {}", not_read(&e)))),
+            }
+        }
+    }
+
+    /// Moves literal auth secrets of a collection or folder to the credential
+    /// store; returns the auth without them and the stored slot names.
+    fn write_auth_secrets(
+        &self,
+        auth: &Auth,
+        owner: &str,
+        id: &str,
+        location: &str,
+        keep: &mut HashSet<String>,
+        notes: &mut Vec<Note>,
+    ) -> (Auth, Vec<String>) {
+        let mut auth = auth.clone();
+        let mut stored = Vec::new();
+        for (slot, value) in take_auth_secrets(&mut auth) {
+            let key = auth_key(owner, id, &slot);
+            if self.store_secret(&key, &value) {
+                keep.insert(key);
+                stored.push(slot);
+            } else {
+                notes.push(Note {
+                    location: location.to_string(),
+                    message: format!(
+                        "`{slot}` was not saved: no credential store is available. \
+                         It stays in memory until the app closes; use a secret variable instead."
+                    ),
+                });
+            }
+        }
+        (auth, stored)
     }
 
     /// Writes a collection. Unchanged files are not touched; files this
@@ -353,7 +493,24 @@ impl FileStore {
         let mut written = HashSet::new();
         let mut secret_keys = HashSet::new();
 
-        let order = self.write_items(&dir, &c.items, &mut written, &mut secret_keys, &mut notes)?;
+        let mut folder_keys = HashSet::new();
+        let order = self.write_items(
+            &dir,
+            &c.items,
+            &mut written,
+            &mut secret_keys,
+            &mut folder_keys,
+            &mut notes,
+        )?;
+        let mut auth_keys = HashSet::new();
+        let (auth, auth_secrets) = self.write_auth_secrets(
+            &c.auth,
+            COLLECTION_AUTH,
+            &c.id,
+            &c.name,
+            &mut auth_keys,
+            &mut notes,
+        );
         let mut var_keys = HashSet::new();
         let vars = self.write_vars(
             &c.variables,
@@ -362,8 +519,8 @@ impl FileStore {
             &mut var_keys,
             &mut notes,
         );
-        let header = if c.variables.iter().any(|v| v.secret) {
-            "# Values of variables marked `secret` are kept in the OS credential store, not in this file.\n"
+        let header = if c.variables.iter().any(|v| v.secret) || !auth_secrets.is_empty() {
+            "# Values of variables marked `secret` and of the fields listed in `secrets` are kept in the OS credential store, not in this file.\n"
         } else {
             ""
         };
@@ -371,14 +528,21 @@ impl FileStore {
             format: FORMAT_VERSION,
             id: c.id.clone(),
             name: c.name.clone(),
+            description: c.description.clone(),
+            secrets: auth_secrets,
             order,
             vars,
+            auth,
         };
         let meta_path = dir.join("collection.toml");
         write_toml(&meta_path, &meta, header)?;
         written.insert(meta_path);
         self.forget_secrets_except("collection/", &HashSet::from([c.id.clone()]), &var_keys);
-
+        self.forget_secrets_except(
+            &format!("{COLLECTION_AUTH}/"),
+            &HashSet::from([c.id.clone()]),
+            &auth_keys,
+        );
         // Remove what belonged to this collection and is gone now.
         let previous = self
             .tracked
@@ -391,6 +555,18 @@ impl FileStore {
             remove_file_and_empty_parents(stale, &dir);
         }
         self.forget_secrets_except("request/", &collection_request_ids(c), &secret_keys);
+        // Folders that were removed are no longer in the id set; forget all
+        // folder secrets except the ones just written.
+        let current = folder_ids(&c.items);
+        let mut owners = self
+            .tracked
+            .lock()
+            .unwrap()
+            .collection_folders
+            .insert(c.id.clone(), current.clone())
+            .unwrap_or_default();
+        owners.extend(current);
+        self.forget_secrets_except(&format!("{FOLDER_AUTH}/"), &owners, &folder_keys);
         Ok(notes)
     }
 
@@ -422,6 +598,7 @@ impl FileStore {
         items: &[Item],
         written: &mut HashSet<PathBuf>,
         secret_keys: &mut HashSet<String>,
+        folder_keys: &mut HashSet<String>,
         notes: &mut Vec<Note>,
     ) -> Result<Vec<String>, StorageError> {
         let mut taken = Vec::new();
@@ -433,6 +610,17 @@ impl FileStore {
                     let name = format!("{stem}{REQUEST_SUFFIX}");
                     let path = dir.join(&name);
                     self.write_request(&path, r, secret_keys, notes)?;
+                    if !r.examples.is_empty() {
+                        let ex_path = examples_path(&path);
+                        write_toml(
+                            &ex_path,
+                            &ExamplesFile {
+                                example: r.examples.clone(),
+                            },
+                            "# Saved example responses (documentation; never sent).\n",
+                        )?;
+                        written.insert(ex_path);
+                    }
                     written.insert(path);
                     order.push(name);
                 }
@@ -444,15 +632,32 @@ impl FileStore {
                     let sub = dir.join(&name);
                     std::fs::create_dir_all(&sub).map_err(io_err(&sub))?;
                     let child_order =
-                        self.write_items(&sub, &f.items, written, secret_keys, notes)?;
+                        self.write_items(&sub, &f.items, written, secret_keys, folder_keys, notes)?;
+                    let (auth, secrets) = self.write_auth_secrets(
+                        &f.auth,
+                        FOLDER_AUTH,
+                        &f.id,
+                        &f.name,
+                        folder_keys,
+                        notes,
+                    );
+                    let header = if secrets.is_empty() {
+                        ""
+                    } else {
+                        SECRET_HEADER
+                    };
                     let meta_path = sub.join("folder.toml");
                     write_toml(
                         &meta_path,
                         &FolderFile {
+                            id: f.id.clone(),
                             name: f.name.clone(),
+                            description: f.description.clone(),
+                            secrets,
                             order: child_order,
+                            auth,
                         },
-                        "",
+                        header,
                     )?;
                     written.insert(meta_path);
                     order.push(name);
@@ -491,6 +696,7 @@ impl FileStore {
             name: r.name.clone(),
             method: spec.method,
             url: spec.url,
+            description: spec.description,
             secrets: stored,
             path_vars: spec.path_vars,
             query: spec.query,
@@ -572,13 +778,21 @@ impl FileStore {
     /// Deletes the collection's files (only those this process knows), its
     /// directory if it is then empty, and its secrets.
     pub fn delete_collection(&self, c: &Collection) -> Result<(), StorageError> {
-        let (dir, files) = {
+        let (dir, files, mut folders) = {
             let mut t = self.tracked.lock().unwrap();
             (
                 t.collection_dirs.remove(&c.id),
                 t.collection_files.remove(&c.id).unwrap_or_default(),
+                t.collection_folders.remove(&c.id).unwrap_or_default(),
             )
         };
+        folders.extend(folder_ids(&c.items));
+        self.forget_secrets_except(&format!("{FOLDER_AUTH}/"), &folders, &HashSet::new());
+        self.forget_secrets_except(
+            &format!("{COLLECTION_AUTH}/"),
+            &HashSet::from([c.id.clone()]),
+            &HashSet::new(),
+        );
         if let Some(dir) = dir {
             for f in &files {
                 remove_file_and_empty_parents(f, &dir);
@@ -782,6 +996,29 @@ impl FileStore {
         self.forget_secrets_except("env/", &HashSet::from([env.id.clone()]), &HashSet::new());
         Ok(())
     }
+}
+
+fn folder_ids(items: &[Item]) -> HashSet<String> {
+    fn walk(items: &[Item], out: &mut HashSet<String>) {
+        for item in items {
+            if let Item::Folder(f) = item {
+                out.insert(f.id.clone());
+                walk(&f.items, out);
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    walk(items, &mut out);
+    out
+}
+
+fn examples_path(request_path: &Path) -> PathBuf {
+    let name = request_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let stem = name.strip_suffix(REQUEST_SUFFIX).unwrap_or(name);
+    request_path.with_file_name(format!("{stem}{EXAMPLES_SUFFIX}"))
 }
 
 fn collection_request_ids(c: &Collection) -> HashSet<String> {

@@ -10,7 +10,10 @@ use std::ops::Range;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use url::Url;
 
-use crate::model::{ApiKeyLocation, Auth, Body, KeyValue, Method, RequestSettings, RequestSpec};
+use crate::model::{
+    ApiKeyLocation, Auth, Body, ClientAuthentication, KeyValue, Method, OAuth2, OAuth2Grant,
+    RequestSettings, RequestSpec, TokenPlacement,
+};
 use crate::vars::{UnresolvedVariables, Variables};
 
 /// Header names that are always treated as sensitive, independent of their value.
@@ -45,7 +48,26 @@ pub enum ResolvedBody {
         content: Vec<u8>,
         content_type: Option<&'static str>,
     },
-    Multipart(Vec<(String, String)>),
+    Multipart(Vec<ResolvedPart>),
+    /// A file whose bytes are the body; read by the engine when sending.
+    File {
+        path: std::path::PathBuf,
+        content_type: Option<&'static str>,
+    },
+}
+
+/// A resolved `multipart/form-data` part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedPart {
+    Text {
+        name: String,
+        value: String,
+    },
+    /// Read by the engine when sending.
+    File {
+        name: String,
+        path: std::path::PathBuf,
+    },
 }
 
 /// A fully substituted request ready to be executed.
@@ -93,6 +115,12 @@ pub enum ResolveError {
     InvalidHeader { name: String, reason: &'static str },
     #[error("path variable(s) without a value: {}", .0.iter().map(|n| format!(":{n}")).collect::<Vec<_>>().join(", "))]
     MissingPathVariables(Vec<String>),
+    #[error("OAuth 2.0: {0}")]
+    OAuth2(String),
+    #[error("no OAuth 2.0 access token: it is fetched before the request is sent")]
+    MissingToken,
+    #[error("file path for the {0} is empty")]
+    EmptyFilePath(String),
 }
 
 /// A URL with its query (and, if `path` is set, its path) replaced by
@@ -242,7 +270,19 @@ impl Resolver<'_> {
     }
 }
 
+/// Resolves a request. OAuth 2.0 auth needs a token: use [`resolve_with_token`].
+/// `Inherit` auth is sent without auth; resolve inheritance first with
+/// [`crate::collection::Collection::effective_auth`].
 pub fn resolve(spec: &RequestSpec, vars: &Variables) -> Result<ResolvedRequest, ResolveError> {
+    resolve_with_token(spec, vars, None)
+}
+
+/// Like [`resolve`], with the access token for OAuth 2.0 auth.
+pub fn resolve_with_token(
+    spec: &RequestSpec,
+    vars: &Variables,
+    token: Option<&str>,
+) -> Result<ResolvedRequest, ResolveError> {
     let mut r = Resolver {
         vars,
         missing: BTreeSet::new(),
@@ -287,7 +327,25 @@ pub fn resolve(spec: &RequestSpec, vars: &Variables) -> Result<ResolvedRequest, 
 
     let mut auth_query = None;
     match &spec.auth {
-        Auth::None => {}
+        Auth::None | Auth::Inherit => {}
+        Auth::OAuth2(o) => {
+            let token = token.ok_or(ResolveError::MissingToken)?.to_string();
+            match o.add_token_to {
+                TokenPlacement::Header => {
+                    let prefix = o.header_prefix.trim();
+                    headers.push(ResolvedHeader {
+                        name: "Authorization".into(),
+                        value: if prefix.is_empty() {
+                            token
+                        } else {
+                            format!("{prefix} {token}")
+                        },
+                        sensitive: true,
+                    });
+                }
+                TokenPlacement::Query => auth_query = Some(("access_token".to_string(), token)),
+            }
+        }
         Auth::Basic { username, password } => {
             let (u, _) = r.sub(username);
             let (p, _) = r.sub(password);
@@ -339,9 +397,40 @@ pub fn resolve(spec: &RequestSpec, vars: &Variables) -> Result<ResolvedRequest, 
                 content_type: spec.body.default_content_type(),
             }
         }
-        Body::Multipart(kvs) => {
-            ResolvedBody::Multipart(r.pairs(kvs).into_iter().map(|(n, v, _)| (n, v)).collect())
+        Body::Multipart(fields) => ResolvedBody::Multipart(
+            fields
+                .iter()
+                .filter(|f| f.enabled)
+                .map(|f| {
+                    let name = r.sub(&f.name).0;
+                    let value = r.sub(&f.value).0;
+                    if f.file {
+                        ResolvedPart::File {
+                            name,
+                            path: value.trim().into(),
+                        }
+                    } else {
+                        ResolvedPart::Text { name, value }
+                    }
+                })
+                .collect(),
+        ),
+        Body::Binary(path) => ResolvedBody::File {
+            path: r.sub(path).0.trim().into(),
+            content_type: spec.body.default_content_type(),
+        },
+    };
+    let empty_file = match &body {
+        ResolvedBody::File { path, .. } if path.as_os_str().is_empty() => {
+            Some("binary body".to_string())
         }
+        ResolvedBody::Multipart(parts) => parts.iter().find_map(|p| match p {
+            ResolvedPart::File { name, path } if path.as_os_str().is_empty() => {
+                Some(format!("form field \"{name}\""))
+            }
+            _ => None,
+        }),
+        _ => None,
     };
 
     if !r.missing.is_empty() {
@@ -349,6 +438,9 @@ pub fn resolve(spec: &RequestSpec, vars: &Variables) -> Result<ResolvedRequest, 
     }
     if !empty_path_vars.is_empty() {
         return Err(ResolveError::MissingPathVariables(empty_path_vars));
+    }
+    if let Some(what) = empty_file {
+        return Err(ResolveError::EmptyFilePath(what));
     }
 
     let mut url = parse_url(&raw_url)?;
@@ -380,6 +472,10 @@ pub fn resolve(spec: &RequestSpec, vars: &Variables) -> Result<ResolvedRequest, 
             content,
             content_type: None,
         },
+        ResolvedBody::File { path, .. } if has_content_type => ResolvedBody::File {
+            path,
+            content_type: None,
+        },
         other => other,
     };
 
@@ -391,6 +487,144 @@ pub fn resolve(spec: &RequestSpec, vars: &Variables) -> Result<ResolvedRequest, 
         headers,
         body,
         settings: spec.settings.clone(),
+    })
+}
+
+/// OAuth 2.0 settings with variables substituted: what the token request is made from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedOAuth2 {
+    pub grant: OAuth2Grant,
+    pub token_url: Url,
+    pub client_id: String,
+    pub client_secret: String,
+    pub username: String,
+    pub password: String,
+    pub scope: String,
+    pub client_authentication: ClientAuthentication,
+    pub extra_params: Vec<(String, String)>,
+}
+
+impl ResolvedOAuth2 {
+    /// Identifies a token: requests with the same settings share one.
+    /// Secrets are hashed, never kept in the key as text.
+    pub fn cache_key(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (
+            &self.client_secret,
+            &self.password,
+            &self.extra_params,
+            self.client_authentication,
+        )
+            .hash(&mut h);
+        format!(
+            "{:?}|{}|{}|{}|{}|{:x}",
+            self.grant,
+            self.token_url,
+            self.client_id,
+            self.username,
+            self.scope,
+            h.finish()
+        )
+    }
+
+    /// The form fields and the `Authorization` header (if any) of the token request.
+    pub fn token_request(&self) -> (Vec<(String, String)>, Option<String>) {
+        let mut form = vec![(
+            "grant_type".to_string(),
+            match self.grant {
+                OAuth2Grant::ClientCredentials => "client_credentials",
+                OAuth2Grant::Password => "password",
+            }
+            .to_string(),
+        )];
+        if self.grant == OAuth2Grant::Password {
+            form.push(("username".into(), self.username.clone()));
+            form.push(("password".into(), self.password.clone()));
+        }
+        if !self.scope.trim().is_empty() {
+            form.push(("scope".into(), self.scope.clone()));
+        }
+        let mut header = None;
+        match self.client_authentication {
+            ClientAuthentication::BasicHeader => {
+                if !self.client_id.is_empty() || !self.client_secret.is_empty() {
+                    header = Some(format!(
+                        "Basic {}",
+                        base64_encode(
+                            format!(
+                                "{}:{}",
+                                form_encode(&self.client_id),
+                                form_encode(&self.client_secret)
+                            )
+                            .as_bytes()
+                        )
+                    ));
+                }
+            }
+            ClientAuthentication::Body => {
+                if !self.client_id.is_empty() {
+                    form.push(("client_id".into(), self.client_id.clone()));
+                }
+                if !self.client_secret.is_empty() {
+                    form.push(("client_secret".into(), self.client_secret.clone()));
+                }
+            }
+        }
+        form.extend(self.extra_params.iter().cloned());
+        (form, header)
+    }
+}
+
+/// `application/x-www-form-urlencoded` encoding of one value (RFC 6749 2.3.1
+/// requires it for client credentials in the Basic header).
+fn form_encode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+/// Substitutes variables in OAuth 2.0 settings and checks what the token request needs.
+pub fn resolve_oauth2(o: &OAuth2, vars: &Variables) -> Result<ResolvedOAuth2, ResolveError> {
+    let mut r = Resolver {
+        vars,
+        missing: BTreeSet::new(),
+    };
+    let token_url = r.sub(&o.token_url).0;
+    let client_id = r.sub(&o.client_id).0;
+    let client_secret = r.sub(&o.client_secret).0;
+    let (username, password) = if o.grant == OAuth2Grant::Password {
+        (r.sub(&o.username).0, r.sub(&o.password).0)
+    } else {
+        (String::new(), String::new())
+    };
+    let scope = r.sub(&o.scope).0;
+    let extra_params = r
+        .pairs(&o.extra_params)
+        .into_iter()
+        .map(|(n, v, _)| (n, v))
+        .collect();
+    if !r.missing.is_empty() {
+        return Err(UnresolvedVariables(r.missing).into());
+    }
+    if token_url.trim().is_empty() {
+        return Err(ResolveError::OAuth2("the token URL is empty".into()));
+    }
+    let token_url =
+        parse_url(&token_url).map_err(|e| ResolveError::OAuth2(format!("token URL: {e}")))?;
+    if o.grant == OAuth2Grant::Password && username.trim().is_empty() {
+        return Err(ResolveError::OAuth2(
+            "the password grant needs a username".into(),
+        ));
+    }
+    Ok(ResolvedOAuth2 {
+        grant: o.grant,
+        token_url,
+        client_id,
+        client_secret,
+        username,
+        password,
+        scope,
+        client_authentication: o.client_authentication,
+        extra_params,
     })
 }
 
@@ -677,6 +911,136 @@ mod tests {
                 .headers
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn oauth2_token_is_added_and_required() {
+        let mut spec = RequestSpec::new(Method::Get, "https://api.test/items");
+        spec.auth = Auth::OAuth2(OAuth2::default());
+        assert_eq!(
+            resolve(&spec, &env()).unwrap_err(),
+            ResolveError::MissingToken
+        );
+        let r = resolve_with_token(&spec, &env(), Some("tok")).unwrap();
+        assert_eq!(r.header("authorization"), Some("Bearer tok"));
+        assert!(
+            r.headers
+                .iter()
+                .all(|h| h.name != "Authorization" || h.sensitive)
+        );
+        if let Auth::OAuth2(o) = &mut spec.auth {
+            o.add_token_to = TokenPlacement::Query;
+        }
+        let r = resolve_with_token(&spec, &env(), Some("tok")).unwrap();
+        assert_eq!(r.url.query(), Some("access_token=tok"));
+        assert!(r.url_sensitive);
+        spec.auth = Auth::Inherit;
+        assert!(
+            resolve(&spec, &env())
+                .unwrap()
+                .header("authorization")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn oauth2_settings_resolve_to_a_token_request() {
+        let mut vars = env();
+        vars.set("user", "max");
+        vars.set_secret("pw", "p&w");
+        let o = OAuth2 {
+            grant: OAuth2Grant::Password,
+            token_url: "{{base_url}}/auth/login/".into(),
+            client_id: "my app".into(),
+            username: "{{user}}".into(),
+            password: "{{pw}}".into(),
+            scope: "read".into(),
+            extra_params: vec![KeyValue::new("client", "{{user}}")],
+            ..OAuth2::default()
+        };
+        let r = resolve_oauth2(&o, &vars).unwrap();
+        assert_eq!(r.token_url.as_str(), "https://api.example.com/auth/login/");
+        let (form, header) = r.token_request();
+        assert_eq!(
+            form,
+            vec![
+                ("grant_type".to_string(), "password".to_string()),
+                ("username".to_string(), "max".to_string()),
+                ("password".to_string(), "p&w".to_string()),
+                ("scope".to_string(), "read".to_string()),
+                ("client".to_string(), "max".to_string()),
+            ]
+        );
+        assert_eq!(
+            header.unwrap(),
+            format!("Basic {}", base64_encode(b"my+app:"))
+        );
+        let in_body = ResolvedOAuth2 {
+            client_authentication: ClientAuthentication::Body,
+            client_secret: "s".into(),
+            ..r.clone()
+        };
+        let (form, header) = in_body.token_request();
+        assert!(header.is_none());
+        assert!(form.contains(&("client_id".to_string(), "my app".to_string())));
+        assert!(form.contains(&("client_secret".to_string(), "s".to_string())));
+        assert_ne!(r.cache_key(), in_body.cache_key());
+        assert!(!r.cache_key().contains("p&w"), "secrets are hashed");
+
+        let mut bad = o.clone();
+        bad.password = "{{nope}}".into();
+        assert!(matches!(
+            resolve_oauth2(&bad, &vars),
+            Err(ResolveError::Unresolved(_))
+        ));
+        bad = o.clone();
+        bad.token_url = " ".into();
+        assert!(matches!(
+            resolve_oauth2(&bad, &vars),
+            Err(ResolveError::OAuth2(_))
+        ));
+        bad = o;
+        bad.username.clear();
+        assert!(matches!(
+            resolve_oauth2(&bad, &vars),
+            Err(ResolveError::OAuth2(_))
+        ));
+    }
+
+    #[test]
+    fn file_bodies_resolve_to_paths() {
+        use crate::model::FormField;
+        let mut vars = env();
+        vars.set("dir", "/data");
+        let mut spec = RequestSpec::new(Method::Post, "https://api.test/upload");
+        spec.body = Body::Binary("{{dir}}/a.jpg".into());
+        let r = resolve(&spec, &vars).unwrap();
+        assert_eq!(
+            r.body,
+            ResolvedBody::File {
+                path: "/data/a.jpg".into(),
+                content_type: Some("application/octet-stream")
+            }
+        );
+        spec.body = Body::Multipart(vec![
+            FormField::text("note", "hi"),
+            FormField::file("image", "{{dir}}/b.png"),
+        ]);
+        let ResolvedBody::Multipart(parts) = resolve(&spec, &vars).unwrap().body else {
+            panic!()
+        };
+        assert_eq!(
+            parts[1],
+            ResolvedPart::File {
+                name: "image".into(),
+                path: "/data/b.png".into()
+            }
+        );
+        spec.body = Body::Binary(" ".into());
+        assert!(matches!(
+            resolve(&spec, &vars),
+            Err(ResolveError::EmptyFilePath(_))
+        ));
     }
 
     #[test]

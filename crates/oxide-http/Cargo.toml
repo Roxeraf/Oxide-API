@@ -10,7 +10,7 @@ rust-version.workspace = true
 oxide-core.workspace = true
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "charset", "system-proxy", "gzip", "brotli", "deflate", "zstd", "stream", "multipart"] }
 rustls = { version = "0.23", default-features = false }
-tokio = { workspace = true, features = ["net", "time", "macros", "rt"] }
+tokio = { workspace = true, features = ["net", "time", "macros", "rt", "fs"] }
 tokio-util.workspace = true
 tower-layer = "0.3"
 tower-service = "0.3"
@@ -18,10 +18,13 @@ hyper = { version = "1", default-features = false }
 thiserror.workspace = true
 tracing.workspace = true
 url.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }
-axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json"] }
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json", "form"] }
+base64 = "0.22"
 serde_json.workspace = true
 rcgen = "0.14"
+tempfile = "3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }

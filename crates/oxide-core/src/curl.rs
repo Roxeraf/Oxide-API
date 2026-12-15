@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use crate::model::{ApiKeyLocation, Auth, Body, KeyValue, Method, RequestSpec};
+use crate::model::{ApiKeyLocation, Auth, Body, FormField, KeyValue, Method, RequestSpec};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CurlImport {
@@ -141,7 +141,7 @@ pub fn import(command: &str) -> Result<CurlImport, CurlError> {
     let mut headers: Vec<KeyValue> = Vec::new();
     let mut data: Vec<(DataKind, String)> = Vec::new();
     let mut json_flag = false;
-    let mut form: Vec<KeyValue> = Vec::new();
+    let mut form: Vec<FormField> = Vec::new();
     let mut user: Option<String> = None;
     let mut get = false;
     let mut head = false;
@@ -228,11 +228,21 @@ pub fn import(command: &str) -> Result<CurlImport, CurlError> {
             "-F" | "--form" | "--form-string" => {
                 let v = value(&flag)?;
                 match v.split_once('=') {
-                    Some((n, val)) if val.starts_with('@') || val.starts_with('<') => warnings
+                    Some((n, val)) if flag != "--form-string" && val.starts_with('@') => {
+                        // `@path;type=...;filename=...`: keep the path.
+                        let path = val[1..].split(';').next().unwrap_or("");
+                        if val.contains(';') {
+                            warnings.push(format!(
+                                "file field {n}: type/filename options are not imported"
+                            ));
+                        }
+                        form.push(FormField::file(n, path));
+                    }
+                    Some((n, val)) if flag != "--form-string" && val.starts_with('<') => warnings
                         .push(format!(
-                            "file field {n} is not imported (file parts are not supported yet)"
+                            "form field {n} reads its value from a file (<); not imported"
                         )),
-                    Some((n, val)) => form.push(KeyValue::new(n, val)),
+                    Some((n, val)) => form.push(FormField::text(n, val)),
                     None => warnings.push(format!("form field ignored: {v}")),
                 }
             }
@@ -464,7 +474,11 @@ pub fn export(spec: &RequestSpec) -> String {
         .map(|h| (h.name.clone(), h.value.clone()))
         .collect();
     match &spec.auth {
-        Auth::None => {}
+        Auth::None | Auth::Inherit => {}
+        Auth::OAuth2(o) => headers.push((
+            "Authorization".into(),
+            format!("{} {{{{access_token}}}}", o.header_prefix.trim()),
+        )),
         Auth::Basic { username, password } => parts.push(format!(
             "-u {}",
             sh_quote(&format!("{username}:{password}"))
@@ -510,13 +524,18 @@ pub fn export(spec: &RequestSpec) -> String {
                 ));
             }
         }
-        Body::Multipart(kvs) => {
-            for kv in kvs.iter().filter(|k| k.enabled) {
-                parts.push(format!(
-                    "--form-string {}",
-                    sh_quote(&format!("{}={}", kv.name, kv.value))
-                ));
+        Body::Multipart(fields) => {
+            for f in fields.iter().filter(|k| k.enabled) {
+                let (flag, value) = if f.file {
+                    ("--form", format!("{}=@{}", f.name, f.value))
+                } else {
+                    ("--form-string", format!("{}={}", f.name, f.value))
+                };
+                parts.push(format!("{flag} {}", sh_quote(&value)));
             }
+        }
+        Body::Binary(path) => {
+            parts.push(format!("--data-binary {}", sh_quote(&format!("@{path}"))))
         }
     }
     if spec.settings.follow_redirects {
@@ -613,12 +632,18 @@ mod tests {
         let r = import("curl -G --data-urlencode 'q=a b' https://x.test/s").unwrap();
         assert_eq!(r.spec.method, Method::Get);
         assert_eq!(r.spec.url, "https://x.test/s?q=a+b");
-        let r = import("curl -F name=x -F file=@a.png https://x.test").unwrap();
+        let r = import("curl -F name=x -F file=@a.png -F 'c=<c.txt' https://x.test").unwrap();
         assert_eq!(
             r.spec.body,
-            Body::Multipart(vec![KeyValue::new("name", "x")])
+            Body::Multipart(vec![
+                FormField::text("name", "x"),
+                FormField::file("file", "a.png")
+            ])
         );
         assert_eq!(r.warnings.len(), 1);
+        let out = export(&r.spec);
+        assert!(out.contains("--form file=@a.png"), "{out}");
+        assert!(out.contains("--form-string name=x"), "{out}");
     }
 
     #[test]

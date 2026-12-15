@@ -134,14 +134,48 @@ pub enum Body {
     Xml(String),
     Text(String),
     FormUrlEncoded(Vec<KeyValue>),
-    /// `multipart/form-data` with text fields. File parts come with collections.
-    Multipart(Vec<KeyValue>),
+    /// `multipart/form-data`: text fields and file fields.
+    Multipart(Vec<FormField>),
+    /// The bytes of a file, read when the request is sent. The path may use `{{variables}}`.
+    Binary(String),
+}
+
+/// A `multipart/form-data` field. File fields hold a path in `value`; the
+/// file is read when the request is sent. Serialized like [`KeyValue`] plus
+/// `file = true`, so text-only files written before file fields existed load unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormField {
+    pub name: String,
+    pub value: String,
+    #[serde(default = "enabled_default", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file: bool,
+}
+
+impl FormField {
+    pub fn text(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+            enabled: true,
+            file: false,
+        }
+    }
+
+    pub fn file(name: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            file: true,
+            ..Self::text(name, path)
+        }
+    }
 }
 
 impl Body {
     pub fn default_content_type(&self) -> Option<&'static str> {
         match self {
             Body::None | Body::Multipart(_) => None, // multipart sets its own boundary
+            Body::Binary(_) => Some("application/octet-stream"),
             Body::Json(_) => Some("application/json"),
             Body::Xml(_) => Some("application/xml"),
             Body::Text(_) => Some("text/plain; charset=utf-8"),
@@ -163,6 +197,9 @@ pub enum ApiKeyLocation {
 pub enum Auth {
     #[default]
     None,
+    /// Use the auth of the enclosing folder or collection (Postman's
+    /// "Inherit auth from parent"). At the top of the chain this means no auth.
+    Inherit,
     Basic {
         username: String,
         password: String,
@@ -176,6 +213,132 @@ pub enum Auth {
         #[serde(default)]
         location: ApiKeyLocation,
     },
+    /// OAuth 2.0: a token is fetched from `token_url` before the request is
+    /// sent, cached until it expires, and added to the request.
+    #[serde(rename = "oauth2")]
+    OAuth2(OAuth2),
+}
+
+impl Auth {
+    /// This auth with `Inherit` replaced by `parent` (the effective auth of
+    /// the enclosing folder or collection).
+    pub fn or_inherited(&self, parent: &Auth) -> Auth {
+        match self {
+            Auth::Inherit => parent.clone(),
+            other => other.clone(),
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Auth::None => "No Auth",
+            Auth::Inherit => "Inherit",
+            Auth::Basic { .. } => "Basic Auth",
+            Auth::Bearer { .. } => "Bearer Token",
+            Auth::ApiKey { .. } => "API Key",
+            Auth::OAuth2(_) => "OAuth 2.0",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuth2Grant {
+    #[default]
+    ClientCredentials,
+    /// Resource owner password credentials.
+    Password,
+}
+
+impl OAuth2Grant {
+    pub fn label(self) -> &'static str {
+        match self {
+            OAuth2Grant::ClientCredentials => "Client credentials",
+            OAuth2Grant::Password => "Password credentials",
+        }
+    }
+}
+
+/// How the client id and secret are sent to the token endpoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientAuthentication {
+    /// `Authorization: Basic base64(client_id:client_secret)` (RFC 6749 2.3.1, Postman's default).
+    #[default]
+    BasicHeader,
+    /// `client_id` and `client_secret` as form fields in the token request body.
+    Body,
+}
+
+/// Where the access token is put on the request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenPlacement {
+    /// `Authorization: <prefix> <token>`.
+    #[default]
+    Header,
+    /// `?access_token=<token>`.
+    Query,
+}
+
+fn bearer() -> String {
+    "Bearer".into()
+}
+fn is_bearer(s: &String) -> bool {
+    s == "Bearer"
+}
+
+/// OAuth 2.0 settings. String fields may contain `{{variables}}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuth2 {
+    #[serde(default)]
+    pub grant: OAuth2Grant,
+    #[serde(default)]
+    pub token_url: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_secret: String,
+    /// Password grant only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    /// Password grant only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "is_default_value")]
+    pub client_authentication: ClientAuthentication,
+    #[serde(default, skip_serializing_if = "is_default_value")]
+    pub add_token_to: TokenPlacement,
+    /// Word before the token in the `Authorization` header.
+    #[serde(default = "bearer", skip_serializing_if = "is_bearer")]
+    pub header_prefix: String,
+    /// Additional form fields for the token request (e.g. `audience`, `resource`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_params: Vec<KeyValue>,
+}
+
+fn is_default_value<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+impl Default for OAuth2 {
+    fn default() -> Self {
+        Self {
+            grant: OAuth2Grant::default(),
+            token_url: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            username: String::new(),
+            password: String::new(),
+            scope: String::new(),
+            client_authentication: ClientAuthentication::default(),
+            add_token_to: TokenPlacement::default(),
+            header_prefix: bearer(),
+            extra_params: Vec::new(),
+        }
+    }
 }
 
 /// Per-request transport settings.
@@ -222,6 +385,9 @@ mod duration_ms {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestSpec {
     pub method: Method,
+    /// Documentation (Markdown). Not sent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     pub url: String,
     /// Values for `:name` path variables in the URL (see
     /// [`crate::resolve::path_variable_names`]). Names without `:`.
@@ -243,6 +409,7 @@ impl RequestSpec {
     pub fn new(method: Method, url: impl Into<String>) -> Self {
         Self {
             method,
+            description: String::new(),
             url: url.into(),
             path_vars: Vec::new(),
             query: Vec::new(),

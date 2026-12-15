@@ -20,8 +20,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use oxide_core::collection::{Collection, Environment, Item, SavedRequest, new_id};
-use oxide_core::{RequestSpec, Variables};
+use oxide_core::collection::{Collection, Environment, Example, Item, SavedRequest};
+use oxide_core::{Auth, RequestSpec, Variables};
 use oxide_storage::{FileStore, History, HistoryEntry, HistoryLimits, KeyringStore, SecretStore};
 
 use crate::request_tab::{Origin, RequestTab, TabEvent};
@@ -61,6 +61,8 @@ pub struct Workspace {
     pub(crate) history: Option<Arc<History>>,
     pub(crate) history_items: Vec<HistoryEntry>,
     pub(crate) sidebar_mode: SidebarMode,
+    /// Files from outside are being dragged over the window.
+    file_drag: bool,
     pub(crate) filter: Entity<InputState>,
     pub(crate) collapsed: HashSet<String>,
     pub(crate) sidebar_rows: Vec<crate::sidebar::Row>,
@@ -181,6 +183,7 @@ impl Workspace {
             history: None,
             history_items: Vec::new(),
             sidebar_mode: SidebarMode::Collections,
+            file_drag: false,
             filter,
             collapsed: HashSet::new(),
             sidebar_rows: Vec::new(),
@@ -300,10 +303,24 @@ impl Workspace {
             t.set_vertical(vertical, cx);
             t
         });
+        {
+            let ws = cx.entity().downgrade();
+            let weak_tab = tab.downgrade();
+            let vars: crate::auth_editor::VarsFn = std::rc::Rc::new(move |cx: &App| {
+                let origin = weak_tab.upgrade().and_then(|t| t.read(cx).origin.clone());
+                ws.upgrade()
+                    .map(|w| w.read(cx).variables_for(origin.as_ref()))
+                    .unwrap_or_default()
+            });
+            tab.update(cx, |t, cx| t.set_vars(vars, cx));
+        }
         let sub = cx.subscribe_in(
             &tab,
             window,
             |this, tab, ev: &TabEvent, window, cx| match ev {
+                TabEvent::SaveExample(example) => {
+                    this.save_example(tab, (**example).clone(), window, cx)
+                }
                 TabEvent::Submit => {
                     if let Some(ix) = this.tabs.iter().position(|t| t == tab) {
                         this.send_tab(ix, window, cx);
@@ -439,8 +456,39 @@ impl Workspace {
             None => self.new_tab(window, cx),
         };
         tab.update(cx, |t, cx| t.load(name, spec, origin, window, cx));
+        self.refresh_tab_context(&tab, cx);
         self.active = self.tabs.iter().position(|t| *t == tab).unwrap_or(0);
         cx.notify();
+    }
+
+    /// Gives a tab its saved request's examples and the auth it inherits.
+    pub(crate) fn refresh_tab_context(&self, tab: &Entity<RequestTab>, cx: &mut Context<Self>) {
+        let origin = tab.read(cx).origin.clone();
+        let found = origin.as_ref().and_then(|o| {
+            let c = self.collections.iter().find(|c| c.id == o.collection_id)?;
+            let path = c.find_request(&o.request_id)?;
+            let parent = &path[..path.len().saturating_sub(1)];
+            let examples = match c.item(&path) {
+                Some(Item::Request(r)) => r.examples.clone(),
+                _ => Vec::new(),
+            };
+            Some((
+                examples,
+                c.inherited_auth(parent),
+                c.inherited_auth_source(parent),
+            ))
+        });
+        tab.update(cx, |t, cx| match found {
+            Some((examples, auth, source)) => t.set_context(examples, auth, Some(source), cx),
+            None => t.set_context(Vec::new(), Auth::None, None, cx),
+        });
+    }
+
+    /// After collection or folder settings changed: refreshes every open tab.
+    pub(crate) fn refresh_all_tab_contexts(&self, cx: &mut Context<Self>) {
+        for tab in self.tabs.clone() {
+            self.refresh_tab_context(&tab, cx);
+        }
     }
 
     // ---- sending and history ----
@@ -652,11 +700,7 @@ impl Workspace {
                 id
             }
         };
-        let request = SavedRequest {
-            id: new_id(),
-            name: name.clone(),
-            spec,
-        };
+        let request = SavedRequest::new(name.clone(), spec);
         let origin = Origin {
             collection_id: collection_id.clone(),
             request_id: request.id.clone(),
@@ -668,6 +712,34 @@ impl Workspace {
         self.sidebar_mode = SidebarMode::Collections;
         self.persist_collection(&collection_id, window, cx);
         tab.update(cx, |t, cx| t.mark_saved(&name, origin, cx));
+        cx.notify();
+    }
+
+    fn save_example(
+        &mut self,
+        tab: &Entity<RequestTab>,
+        example: Example,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(o) = tab.read(cx).origin.clone() else {
+            window.push_notification(
+                Notification::info("Save the request to a collection first, then save examples."),
+                cx,
+            );
+            return;
+        };
+        let Some(r) = self
+            .collection_mut(&o.collection_id)
+            .and_then(|c| c.request_mut(&o.request_id))
+        else {
+            return;
+        };
+        r.examples.push(example);
+        let n = r.examples.len();
+        self.persist_collection(&o.collection_id, window, cx);
+        self.refresh_tab_context(tab, cx);
+        window.push_notification(Notification::info(format!("Saved as example {n}")), cx);
         cx.notify();
     }
 
@@ -940,8 +1012,40 @@ impl Workspace {
     }
 }
 
+/// Shown while files are dragged over the window.
+fn drop_overlay(cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    div().absolute().inset_0().p_4().child(
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .rounded_lg()
+            .border_2()
+            .border_dashed()
+            .border_color(theme.primary)
+            .bg(theme.background.opacity(0.92))
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Drop to import"),
+            )
+            .child(
+                div().text_sm().text_color(theme.muted_foreground).child(
+                    "Postman collections (v2.0/v2.1) and environments, several files at once",
+                ),
+            ),
+    )
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.file_drag && !cx.has_active_drag() {
+            // The drag left the window without a drop.
+            self.file_drag = false;
+        }
         let sidebar = crate::sidebar::render(self, window, cx);
         let main = v_flex()
             .size_full()
@@ -986,9 +1090,22 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &ToggleTheme, window, cx| this.toggle_theme(window, cx)),
             )
+            .on_drag_move::<ExternalPaths>(cx.listener(|this, _, _, cx| {
+                if !this.file_drag {
+                    this.file_drag = true;
+                    cx.notify();
+                }
+            }))
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.file_drag = false;
+                crate::dialogs::import_paths(paths.paths().to_vec(), window, cx);
+                cx.notify();
+            }))
+            .relative()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .when(self.file_drag, |el| el.child(drop_overlay(cx)))
             .child(self.render_toolbar(cx))
             .child(
                 div().flex_1().min_h_0().child(

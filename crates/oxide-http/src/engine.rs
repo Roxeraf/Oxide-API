@@ -3,12 +3,13 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use oxide_core::{Method, RequestSpec, ResolvedBody, ResolvedRequest, Variables};
+use oxide_core::{Method, RequestSpec, ResolvedRequest, Variables};
 use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::error::{FailureKind, HttpError, Phase, classify};
+use crate::files::{self, SendBody, SendPart};
 use crate::probe::{self, ConnectTimingLayer, Observed, Recorder, TimedResolver};
 
 /// Engine-wide settings (per-request settings live in [`oxide_core::RequestSettings`]).
@@ -159,7 +160,7 @@ impl HttpEngine {
         let mut method = req.method.clone();
         let mut url = req.url.clone();
         let mut headers = req.headers.clone();
-        let mut body = req.body.clone();
+        let mut body = files::prepare(&req.body).await?;
         let mut redirects = Vec::new();
 
         loop {
@@ -233,7 +234,7 @@ impl HttpEngine {
                     if method != Method::Head {
                         method = Method::Get;
                     }
-                    body = ResolvedBody::None;
+                    body = SendBody::None;
                     headers.retain(|h| {
                         !h.name.eq_ignore_ascii_case("content-type")
                             && !h.name.eq_ignore_ascii_case("content-length")
@@ -300,7 +301,7 @@ impl HttpEngine {
 }
 
 impl HttpError {
-    fn with_chain(mut self, text: String) -> Self {
+    pub(crate) fn with_chain(mut self, text: String) -> Self {
         if self.explanation.is_empty() {
             self.explanation = text.clone();
         }
@@ -327,7 +328,7 @@ fn build_request(
     method: &Method,
     url: &Url,
     headers: &[oxide_core::ResolvedHeader],
-    body: &ResolvedBody,
+    body: &SendBody,
 ) -> reqwest::RequestBuilder {
     let m = reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
     let mut b = client.request(m, url.clone());
@@ -339,8 +340,8 @@ fn build_request(
         b = b.header(reqwest::header::ACCEPT, "*/*");
     }
     match body {
-        ResolvedBody::None => b,
-        ResolvedBody::Bytes {
+        SendBody::None => b,
+        SendBody::Bytes {
             content,
             content_type,
         } => {
@@ -349,10 +350,27 @@ fn build_request(
             }
             b.body(content.clone())
         }
-        ResolvedBody::Multipart(fields) => {
+        SendBody::Multipart(parts) => {
             let mut form = reqwest::multipart::Form::new();
-            for (n, v) in fields {
-                form = form.text(n.clone(), v.clone());
+            for p in parts {
+                form = match p {
+                    SendPart::Text { name, value } => form.text(name.clone(), value.clone()),
+                    SendPart::File {
+                        name,
+                        file_name,
+                        content,
+                        mime,
+                    } => {
+                        let part = reqwest::multipart::Part::bytes(content.clone())
+                            .file_name(file_name.clone());
+                        let part = match part.mime_str(mime) {
+                            Ok(p) => p,
+                            Err(_) => reqwest::multipart::Part::bytes(content.clone())
+                                .file_name(file_name.clone()),
+                        };
+                        form.part(name.clone(), part)
+                    }
+                };
             }
             b.multipart(form)
         }

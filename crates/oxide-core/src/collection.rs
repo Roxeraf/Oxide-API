@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::RequestSpec;
+use crate::model::{Auth, KeyValue, RequestSpec};
 use crate::vars::Variables;
 
 /// A new random identifier (UUID v4, lowercase hyphenated).
@@ -19,12 +19,72 @@ pub struct SavedRequest {
     pub id: String,
     pub name: String,
     pub spec: RequestSpec,
+    /// Saved example responses (Postman "examples"), for documentation.
+    pub examples: Vec<Example>,
+}
+
+impl SavedRequest {
+    pub fn new(name: impl Into<String>, spec: RequestSpec) -> Self {
+        Self {
+            id: new_id(),
+            name: name.into(),
+            spec,
+            examples: Vec::new(),
+        }
+    }
+}
+
+/// A saved response: what the API answered at some point, kept as documentation.
+/// Never contains secrets: sensitive header values are dropped when it is created.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Example {
+    pub name: String,
+    /// HTTP status code; 0 if unknown.
+    #[serde(default)]
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<KeyValue>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    /// The request that produced it, if it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RequestSpec>,
+}
+
+impl Example {
+    /// The `Content-Type` header value, if any.
+    pub fn content_type(&self) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+            .map(|h| h.value.as_str())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
+    /// Stable identity (used for the credential-store entries of its auth).
+    pub id: String,
     pub name: String,
+    /// Auth for requests in this folder that inherit theirs.
+    pub auth: Auth,
+    /// Documentation (Markdown).
+    pub description: String,
     pub items: Vec<Item>,
+}
+
+impl Folder {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            id: new_id(),
+            name: name.into(),
+            auth: Auth::Inherit,
+            description: String::new(),
+            items: Vec::new(),
+        }
+    }
 }
 
 // Most items are requests; boxing them would add an allocation per request
@@ -49,6 +109,10 @@ impl Item {
 pub struct Collection {
     pub id: String,
     pub name: String,
+    /// Auth for requests and folders that inherit theirs.
+    pub auth: Auth,
+    /// Documentation (Markdown).
+    pub description: String,
     /// Variables that apply to every request in the collection. An active
     /// environment's variables take precedence over these.
     pub variables: Vec<EnvVar>,
@@ -60,9 +124,58 @@ impl Collection {
         Self {
             id: new_id(),
             name: name.into(),
+            auth: Auth::None,
+            description: String::new(),
             variables: Vec::new(),
             items: Vec::new(),
         }
+    }
+
+    /// The auth a request inheriting from the folder at `folder_path` (indices
+    /// from the root; empty for the collection itself) gets: the nearest
+    /// folder auth that is not `Inherit`, else the collection's.
+    pub fn inherited_auth(&self, folder_path: &[usize]) -> Auth {
+        let mut auth = self.auth.or_inherited(&Auth::None);
+        let mut items = &self.items;
+        for ix in folder_path {
+            match items.get(*ix) {
+                Some(Item::Folder(f)) => {
+                    auth = f.auth.or_inherited(&auth);
+                    items = &f.items;
+                }
+                _ => break,
+            }
+        }
+        auth
+    }
+
+    /// The auth the request with this id is sent with (`Inherit` resolved).
+    pub fn effective_auth(&self, request_id: &str) -> Option<Auth> {
+        let path = self.find_request(request_id)?;
+        let Some(Item::Request(r)) = self.item(&path) else {
+            return None;
+        };
+        let parent = self.inherited_auth(&path[..path.len() - 1]);
+        Some(r.spec.auth.or_inherited(&parent))
+    }
+
+    /// Where the auth an inheriting request at `folder_path` gets comes from,
+    /// e.g. `collection "Shop"` or `folder "Orders"`.
+    pub fn inherited_auth_source(&self, folder_path: &[usize]) -> String {
+        let mut source = format!("collection \"{}\"", self.name);
+        let mut items = &self.items;
+        for ix in folder_path {
+            match items.get(*ix) {
+                Some(Item::Folder(f)) => {
+                    if f.auth != Auth::Inherit {
+                        source = format!("folder \"{}\"", f.name);
+                    }
+                    items = &f.items;
+                }
+                _ => break,
+            }
+        }
+        source
     }
 
     /// Visits every request with its folder path.
@@ -165,11 +278,13 @@ impl Item {
         match self {
             Item::Request(r) => Item::Request(SavedRequest {
                 id: new_id(),
-                name: r.name.clone(),
-                spec: r.spec.clone(),
+                ..r.clone()
             }),
             Item::Folder(f) => Item::Folder(Folder {
+                id: new_id(),
                 name: f.name.clone(),
+                auth: f.auth.clone(),
+                description: f.description.clone(),
                 items: f.items.iter().map(Item::duplicate).collect(),
             }),
         }
@@ -264,25 +379,20 @@ mod tests {
     #[test]
     fn walk_requests_with_paths() {
         let req = |n: &str| {
-            Item::Request(SavedRequest {
-                id: new_id(),
-                name: n.into(),
-                spec: RequestSpec::new(Method::Get, "http://x"),
-            })
+            Item::Request(SavedRequest::new(
+                n,
+                RequestSpec::new(Method::Get, "http://x"),
+            ))
+        };
+        let folder = |n: &str, items| {
+            let mut f = Folder::new(n);
+            f.items = items;
+            Item::Folder(f)
         };
         let mut c = Collection::new("C");
         c.items = vec![
             req("root"),
-            Item::Folder(Folder {
-                name: "A".into(),
-                items: vec![
-                    req("a1"),
-                    Item::Folder(Folder {
-                        name: "B".into(),
-                        items: vec![req("b1")],
-                    }),
-                ],
-            }),
+            folder("A", vec![req("a1"), folder("B", vec![req("b1")])]),
         ];
         let mut seen = Vec::new();
         c.for_each_request(|path, r| seen.push(format!("{}/{}", path.join("/"), r.name)));
@@ -314,6 +424,45 @@ mod tests {
         assert_eq!(c.remove(&[1, 1, 0]).unwrap().name(), "renamed");
         assert_eq!(c.find_request(&id), None);
         assert!(c.remove(&[9]).is_none());
+    }
+
+    #[test]
+    fn auth_inheritance() {
+        let bearer = |t: &str| Auth::Bearer { token: t.into() };
+        let mut inherit = RequestSpec::new(Method::Get, "http://x");
+        inherit.auth = Auth::Inherit;
+        let mut own = inherit.clone();
+        own.auth = bearer("own");
+        let r1 = SavedRequest::new("r1", inherit.clone());
+        let r2 = SavedRequest::new("r2", inherit.clone());
+        let r3 = SavedRequest::new("r3", own);
+        let r4 = SavedRequest::new("r4", inherit.clone());
+        let (id1, id2, id3, id4) = (r1.id.clone(), r2.id.clone(), r3.id.clone(), r4.id.clone());
+        let mut inner = Folder::new("Inner"); // inherits
+        inner.items = vec![Item::Request(r2)];
+        let mut outer = Folder::new("Outer");
+        outer.auth = bearer("folder");
+        outer.items = vec![Item::Folder(inner), Item::Request(r3)];
+        let mut c = Collection::new("C");
+        c.auth = bearer("collection");
+        c.items = vec![Item::Request(r1), Item::Folder(outer), Item::Request(r4)];
+
+        assert_eq!(c.effective_auth(&id1), Some(bearer("collection")));
+        assert_eq!(
+            c.effective_auth(&id2),
+            Some(bearer("folder")),
+            "nearest folder wins"
+        );
+        assert_eq!(c.effective_auth(&id3), Some(bearer("own")));
+        assert_eq!(c.inherited_auth_source(&[1, 0]), "folder \"Outer\"");
+        assert_eq!(c.inherited_auth_source(&[]), "collection \"C\"");
+        c.auth = Auth::Inherit;
+        assert_eq!(
+            c.effective_auth(&id4),
+            Some(Auth::None),
+            "inherit at the top means none"
+        );
+        assert_eq!(c.effective_auth("missing"), None);
     }
 
     #[test]

@@ -14,12 +14,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use oxide_core::{Method, RequestSpec, Variables};
+use oxide_core::collection::Example;
+use oxide_core::{Auth, Method, RequestSpec, Variables};
 use oxide_http::CancellationToken;
 use oxide_storage::Outcome;
 
-use crate::request_panel::{Edited, RequestPanel};
-use crate::response_panel::{PreparedBody, ResponsePanel, Target};
+use crate::request_panel::{Edited, RequestPanel, ShowExample};
+use crate::response_panel::{PreparedBody, ResponsePanel, SaveAsExample, Target};
 use crate::{Services, style};
 
 const CUSTOM: &str = "Custom…";
@@ -44,6 +45,8 @@ pub enum TabEvent {
     Submit,
     /// Title, method or dirty state changed.
     Changed,
+    /// Keep the current response as a saved example of this request.
+    SaveExample(Box<Example>),
     /// A request finished; the spec is what was sent (variables unresolved).
     Finished {
         spec: Box<RequestSpec>,
@@ -65,6 +68,10 @@ pub struct RequestTab {
     pub name: SharedString,
     pub origin: Option<Origin>,
     pub dirty: bool,
+    /// Saved examples of the request (shown in the Examples section).
+    examples: Vec<Example>,
+    /// The auth `Inherit` resolves to, from the collection or folder.
+    inherited_auth: Auth,
     vertical: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -83,7 +90,7 @@ impl RequestTab {
         let custom_method = cx.new(|cx| InputState::new(window, cx).placeholder("METHOD"));
         let url = cx
             .new(|cx| InputState::new(window, cx).placeholder("https://api.example.com/v1/orders"));
-        let request = cx.new(|cx| RequestPanel::new(window, cx));
+        let request = cx.new(|cx| RequestPanel::new(services.clone(), window, cx));
         let response = cx.new(|cx| ResponsePanel::new(window, cx));
 
         let subscriptions = vec![
@@ -124,6 +131,21 @@ impl RequestTab {
                 }
             }),
             cx.subscribe(&request, |this, _, _: &Edited, cx| this.mark_dirty(cx)),
+            cx.subscribe_in(&request, window, |this, _, ev: &ShowExample, window, cx| {
+                if let Some(e) = this.examples.get(ev.0).cloned() {
+                    this.response
+                        .update(cx, |r, cx| r.show_example(&e, window, cx));
+                }
+            }),
+            cx.subscribe(&response, |this, _, ev: &SaveAsExample, cx| {
+                let Ok(spec) = this.spec(cx) else { return };
+                let mut example = ev.0.clone();
+                let mut request = spec;
+                oxide_core::secrets::take_secrets(&mut request);
+                request.description.clear();
+                example.request = Some(request);
+                cx.emit(TabEvent::SaveExample(Box::new(example)));
+            }),
         ];
 
         Self {
@@ -139,6 +161,8 @@ impl RequestTab {
             name: "Untitled".into(),
             origin: None,
             dirty: false,
+            examples: Vec::new(),
+            inherited_auth: Auth::None,
             vertical: false,
             _subscriptions: subscriptions,
         }
@@ -170,12 +194,44 @@ impl RequestTab {
         let url = spec.url.clone();
         self.url.update(cx, |s, cx| s.set_value(url, window, cx));
         self.request.update(cx, |r, cx| r.load(spec, window, cx));
+        self.response.update(cx, |r, cx| r.clear_example(cx));
         self.name = name.to_string().into();
         self.origin = origin;
         self.dirty = false;
         self.validation = None;
         cx.emit(TabEvent::Changed);
         cx.notify();
+    }
+
+    pub fn set_vars(&mut self, vars: crate::auth_editor::VarsFn, cx: &mut Context<Self>) {
+        self.request.update(cx, |r, cx| r.set_vars(vars, cx));
+    }
+
+    /// Examples and inherited auth of the saved request (from the workspace).
+    pub fn set_context(
+        &mut self,
+        examples: Vec<Example>,
+        inherited: Auth,
+        inherited_from: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.examples = examples.clone();
+        let hint = inherited_from.map(|source| match &inherited {
+            Auth::None | Auth::Inherit => format!("Inherits from {source}, which has no auth: sent without auth."),
+            a => format!("Uses {} from {source}. Change it in the {source} settings (right-click it in the sidebar).", a.label()),
+        });
+        self.inherited_auth = inherited;
+        self.request.update(cx, |r, cx| {
+            r.set_examples(examples, cx);
+            r.set_inherit_hint(hint, cx);
+        });
+    }
+
+    /// The request as it will be sent: `Inherit` replaced by the collection's or folder's auth.
+    pub fn effective_spec(&self, cx: &App) -> Result<RequestSpec, String> {
+        let mut spec = self.spec(cx)?;
+        spec.auth = spec.auth.or_inherited(&self.inherited_auth);
+        Ok(spec)
     }
 
     pub fn focus_url(tab: &Entity<Self>, window: &mut Window, cx: &mut App) {
@@ -227,6 +283,7 @@ impl RequestTab {
         let parts = self.request.read(cx).parts(cx)?;
         Ok(RequestSpec {
             method,
+            description: parts.description,
             url: self.url.read(cx).value().to_string(),
             path_vars: parts.path_vars,
             query: parts.query,
@@ -269,13 +326,16 @@ impl RequestTab {
         let cancel = CancellationToken::new();
         let (tx, rx) = futures_channel::oneshot::channel();
         let engine = self.services.engine.clone();
+        let tokens = self.services.tokens.clone();
         let token = cancel.clone();
         let sent = spec.clone();
+        let mut spec = spec;
+        spec.auth = spec.auth.or_inherited(&self.inherited_auth);
         // Everything slow (network, JSON validation, formatting, line indexing)
         // happens on the network runtime; the UI thread only applies results.
         self.services.runtime.spawn(async move {
             let started = Instant::now();
-            let result = match engine.send(&spec, &vars, token).await {
+            let result = match engine.send_authorized(&spec, &vars, &tokens, token).await {
                 Ok(mut resp) => {
                     let outcome = Outcome::Response {
                         status: resp.status,
@@ -379,7 +439,7 @@ impl RequestTab {
                     .ghost()
                     .label("cURL")
                     .tooltip("Copy as cURL ({{variables}} are not resolved)")
-                    .on_click(cx.listener(|this, _, window, cx| match this.spec(cx) {
+                    .on_click(cx.listener(|this, _, window, cx| match this.effective_spec(cx) {
                         Ok(spec) => {
                             cx.write_to_clipboard(ClipboardItem::new_string(oxide_core::curl::export(&spec)));
                             window.push_notification(

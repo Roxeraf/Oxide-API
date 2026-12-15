@@ -1,20 +1,27 @@
-//! Request editor: query parameters, headers, body, auth and settings. The
-//! method and URL live in the tab's request bar.
+//! Request editor: query parameters, headers, body, auth, settings,
+//! documentation and saved examples. The method and URL live in the tab's
+//! request bar.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
     input::{Editor, EditorState, Input, InputEvent, InputState},
     tab::{Tab, TabBar},
+    text::TextView,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use oxide_core::{ApiKeyLocation, Auth, Body, KeyValue, RequestSettings, RequestSpec};
+use oxide_core::collection::Example;
+use oxide_core::{Auth, Body, FormField, KeyValue, RequestSettings, RequestSpec};
+
+use crate::Services;
+use crate::auth_editor::{AuthEdited, AuthEditor, VarsFn};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -23,10 +30,15 @@ enum Section {
     Body,
     Auth,
     Settings,
+    Docs,
+    Examples,
 }
 
 /// Emitted whenever the user changes anything in the panel.
 pub struct Edited;
+
+/// The user picked a saved example to look at (index into the examples).
+pub struct ShowExample(pub usize);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BodyMode {
@@ -36,16 +48,18 @@ enum BodyMode {
     Text,
     Form,
     Multipart,
+    Binary,
 }
 
 impl BodyMode {
-    const ALL: [BodyMode; 6] = [
+    const ALL: [BodyMode; 7] = [
         BodyMode::None,
         BodyMode::Json,
         BodyMode::Xml,
         BodyMode::Text,
         BodyMode::Form,
         BodyMode::Multipart,
+        BodyMode::Binary,
     ];
     fn label(self) -> &'static str {
         match self {
@@ -55,6 +69,7 @@ impl BodyMode {
             BodyMode::Text => "Text",
             BodyMode::Form => "Form URL-encoded",
             BodyMode::Multipart => "Multipart",
+            BodyMode::Binary => "File",
         }
     }
     fn language(self) -> &'static str {
@@ -62,31 +77,6 @@ impl BodyMode {
             BodyMode::Json => "json",
             BodyMode::Xml => "html",
             _ => "plaintext",
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AuthMode {
-    None,
-    Bearer,
-    Basic,
-    ApiKey,
-}
-
-impl AuthMode {
-    const ALL: [AuthMode; 4] = [
-        AuthMode::None,
-        AuthMode::Bearer,
-        AuthMode::Basic,
-        AuthMode::ApiKey,
-    ];
-    fn label(self) -> &'static str {
-        match self {
-            AuthMode::None => "No Auth",
-            AuthMode::Bearer => "Bearer Token",
-            AuthMode::Basic => "Basic Auth",
-            AuthMode::ApiKey => "API Key",
         }
     }
 }
@@ -109,13 +99,13 @@ pub struct RequestPanel {
     headers: Entity<EditorState>,
     body_mode: BodyMode,
     body: Entity<EditorState>,
-    auth_mode: AuthMode,
-    bearer_token: Entity<InputState>,
-    basic_user: Entity<InputState>,
-    basic_pass: Entity<InputState>,
-    api_key_name: Entity<InputState>,
-    api_key_value: Entity<InputState>,
-    api_key_in_query: bool,
+    /// Path of the file sent as the body in `Binary` mode.
+    body_file: Entity<InputState>,
+    auth: Entity<AuthEditor>,
+    description: Entity<EditorState>,
+    /// Docs are shown rendered; the editor appears on "Edit".
+    editing_docs: bool,
+    examples: Vec<Example>,
     timeout_ms: Entity<InputState>,
     follow_redirects: bool,
     verify_tls: bool,
@@ -125,9 +115,11 @@ pub struct RequestPanel {
 }
 
 impl EventEmitter<Edited> for RequestPanel {}
+impl EventEmitter<ShowExample> for RequestPanel {}
 
 /// The parts of a request this panel owns.
 pub struct RequestParts {
+    pub description: String,
     pub path_vars: Vec<KeyValue>,
     pub query: Vec<KeyValue>,
     pub headers: Vec<KeyValue>,
@@ -137,7 +129,7 @@ pub struct RequestParts {
 }
 
 impl RequestPanel {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let headers = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("plaintext")
@@ -151,39 +143,28 @@ impl RequestPanel {
                 .placeholder("page=1\n# limit=50  (lines starting with # are skipped)")
         });
         let body = cx.new(|cx| EditorState::new(window, cx).language("json"));
-        let input = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
-            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
-        };
-        let secret = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
-            cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(placeholder)
-                    .masked(true)
-            })
-        };
-        let bearer_token = secret("Token or {{variable}}", window, cx);
-        let basic_user = input("Username", window, cx);
-        let basic_pass = secret("Password or {{variable}}", window, cx);
-        let api_key_name = cx.new(|cx| InputState::new(window, cx).default_value("X-API-Key"));
-        let api_key_value = secret("Key value or {{variable}}", window, cx);
+        let description = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("plaintext")
+                .placeholder("Documentation for this request (Markdown)")
+        });
+        let body_file = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Path to the file to send, or {{variable}}")
+        });
+        let auth = cx.new(|cx| AuthEditor::new(services, true, window, cx));
         let timeout_ms = cx.new(|cx| InputState::new(window, cx).default_value("30000"));
 
-        let mut subscriptions = Vec::new();
-        for e in [&params, &headers, &body] {
+        let mut subscriptions = vec![cx.subscribe(&auth, |this, _, _: &AuthEdited, cx| {
+            this.changed(cx);
+        })];
+        for e in [&params, &headers, &body, &description] {
             subscriptions.push(cx.subscribe(e, |_, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.emit(Edited);
                 }
             }));
         }
-        for e in [
-            &bearer_token,
-            &basic_user,
-            &basic_pass,
-            &api_key_name,
-            &api_key_value,
-            &timeout_ms,
-        ] {
+        for e in [&body_file, &timeout_ms] {
             subscriptions.push(cx.subscribe(e, |_, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.emit(Edited);
@@ -199,19 +180,34 @@ impl RequestPanel {
             headers,
             body_mode: BodyMode::None,
             body,
-            auth_mode: AuthMode::None,
-            bearer_token,
-            basic_user,
-            basic_pass,
-            api_key_name,
-            api_key_value,
-            api_key_in_query: false,
+            body_file,
+            auth,
+            description,
+            editing_docs: false,
+            examples: Vec::new(),
             timeout_ms,
             follow_redirects: true,
             verify_tls: true,
             base_settings: RequestSettings::default(),
             _subscriptions: subscriptions,
         }
+    }
+
+    pub fn set_vars(&mut self, vars: VarsFn, cx: &mut Context<Self>) {
+        self.auth.update(cx, |a, _| a.set_vars(vars));
+    }
+
+    /// What `Inherit` auth resolves to, shown in the Auth section.
+    pub fn set_inherit_hint(&mut self, hint: Option<String>, cx: &mut Context<Self>) {
+        self.auth.update(cx, |a, cx| a.set_inherit_hint(hint, cx));
+    }
+
+    pub fn set_examples(&mut self, examples: Vec<Example>, cx: &mut Context<Self>) {
+        self.examples = examples;
+        if self.section == Section::Examples && self.examples.is_empty() {
+            self.section = Section::Params;
+        }
+        cx.notify();
     }
 
     /// Replaces every field with the request's values (no `Edited` event).
@@ -238,36 +234,25 @@ impl RequestPanel {
             Body::Xml(t) => (BodyMode::Xml, t.clone()),
             Body::Text(t) => (BodyMode::Text, t.clone()),
             Body::FormUrlEncoded(kv) => (BodyMode::Form, kv_lines(kv, "=")),
-            Body::Multipart(kv) => (BodyMode::Multipart, kv_lines(kv, "=")),
+            Body::Multipart(fields) => (BodyMode::Multipart, form_lines(fields)),
+            Body::Binary(_) => (BodyMode::Binary, String::new()),
         };
+        let file = match &spec.body {
+            Body::Binary(path) => path.clone(),
+            _ => String::new(),
+        };
+        self.body_file
+            .update(cx, |s, cx| s.set_value(file, window, cx));
+        let description = spec.description.clone();
+        self.editing_docs = description.is_empty();
+        self.description
+            .update(cx, |e, cx| e.set_value(description, window, cx));
         self.body_mode = mode;
         self.body.update(cx, |e, cx| {
             e.set_highlighter(mode.language(), cx);
             e.set_value(text, window, cx);
         });
-        self.auth_mode = AuthMode::None;
-        match &spec.auth {
-            Auth::None => {}
-            Auth::Bearer { token } => {
-                self.auth_mode = AuthMode::Bearer;
-                set(&self.bearer_token, token, window, cx);
-            }
-            Auth::Basic { username, password } => {
-                self.auth_mode = AuthMode::Basic;
-                set(&self.basic_user, username, window, cx);
-                set(&self.basic_pass, password, window, cx);
-            }
-            Auth::ApiKey {
-                name,
-                value,
-                location,
-            } => {
-                self.auth_mode = AuthMode::ApiKey;
-                set(&self.api_key_name, name, window, cx);
-                set(&self.api_key_value, value, window, cx);
-                self.api_key_in_query = *location == ApiKeyLocation::Query;
-            }
-        }
+        self.auth.update(cx, |a, cx| a.load(&spec.auth, window, cx));
         set(
             &self.timeout_ms,
             &spec.settings.timeout.as_millis().to_string(),
@@ -283,7 +268,7 @@ impl RequestPanel {
             Section::Body
         } else if !spec.headers.is_empty() {
             Section::Headers
-        } else if self.auth_mode != AuthMode::None {
+        } else if !matches!(spec.auth, Auth::None | Auth::Inherit) {
             Section::Auth
         } else {
             Section::Params
@@ -349,28 +334,11 @@ impl RequestPanel {
             BodyMode::Xml => Body::Xml(text),
             BodyMode::Text => Body::Text(text),
             BodyMode::Form => Body::FormUrlEncoded(parse_kv_lines(&text, "Form")?),
-            BodyMode::Multipart => Body::Multipart(parse_kv_lines(&text, "Multipart")?),
+            BodyMode::Multipart => Body::Multipart(parse_form_lines(&text)?),
+            BodyMode::Binary => Body::Binary(self.body_file.read(cx).value().trim().to_string()),
         };
         let val = |e: &Entity<InputState>| e.read(cx).value().to_string();
-        let auth = match self.auth_mode {
-            AuthMode::None => Auth::None,
-            AuthMode::Bearer => Auth::Bearer {
-                token: val(&self.bearer_token),
-            },
-            AuthMode::Basic => Auth::Basic {
-                username: val(&self.basic_user),
-                password: val(&self.basic_pass),
-            },
-            AuthMode::ApiKey => Auth::ApiKey {
-                name: val(&self.api_key_name),
-                value: val(&self.api_key_value),
-                location: if self.api_key_in_query {
-                    ApiKeyLocation::Query
-                } else {
-                    ApiKeyLocation::Header
-                },
-            },
-        };
+        let auth = self.auth.read(cx).auth(cx);
         let timeout_ms: u64 = val(&self.timeout_ms)
             .trim()
             .parse()
@@ -389,6 +357,7 @@ impl RequestPanel {
             .map(|p| KeyValue::new(p.name.to_string(), p.input.read(cx).value().to_string()))
             .collect();
         Ok(RequestParts {
+            description: self.description.read(cx).value().to_string(),
             path_vars,
             query,
             headers,
@@ -493,11 +462,37 @@ impl RequestPanel {
                     .text_color(muted)
                     .child("This request has no body.")
                     .into_any_element(),
+                BodyMode::Binary => v_flex()
+                    .p_3()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.body_file).small()))
+                            .child(
+                                Button::new("body-file-browse")
+                                    .small()
+                                    .label("Choose…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.choose_file(window, cx)
+                                    })),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(muted).child(
+                        "The file is read when the request is sent. Content-Type follows the file \
+                         extension unless set in Headers.",
+                    ))
+                    .into_any_element(),
                 BodyMode::Form | BodyMode::Multipart => v_flex()
                     .flex_1()
                     .min_h_0()
                     .child(div().px_3().text_xs().text_color(muted).child(
-                        "One text field per line: name=value. File fields are not supported yet.",
+                        if self.body_mode == BodyMode::Multipart {
+                            "One field per line: name=value, or name=@/path/to/file for a file. \
+                             Start a text value with \\@ to send a literal @."
+                        } else {
+                            "One field per line: name=value."
+                        },
                     ))
                     .child(
                         div()
@@ -515,59 +510,116 @@ impl RequestPanel {
             .into_any_element()
     }
 
-    fn render_auth(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn choose_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(p) = paths.first()
+            {
+                let p = p.display().to_string();
+                this.update_in(cx, |this, window, cx| {
+                    this.body_file
+                        .update(cx, |s, cx| s.set_value(p, window, cx));
+                    this.changed(cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn render_docs(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let field = |label: &'static str, input: &Entity<InputState>| {
-            h_flex()
-                .gap_3()
-                .child(div().w(px(110.)).text_sm().text_color(muted).child(label))
-                .child(div().w(px(360.)).child(Input::new(input).small()))
-        };
+        let text = self.description.read(cx).value().to_string();
+        let editing = self.editing_docs || text.trim().is_empty();
         v_flex()
-            .p_3()
-            .gap_3()
+            .size_full()
             .child(
-                TabBar::new("auth-mode")
-                    .segmented()
-                    .xsmall()
-                    .selected_index(AuthMode::ALL.iter().position(|m| *m == self.auth_mode).unwrap_or(0))
-                    .children(AuthMode::ALL.iter().map(|m| Tab::new().label(m.label())))
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        this.auth_mode = AuthMode::ALL[*ix];
-                        this.changed(cx);
-                    })),
+                h_flex()
+                    .px_3()
+                    .py_1()
+                    .gap_2()
+                    .child(div().text_xs().text_color(muted).child(if editing {
+                        "Markdown. Saved with the request and exported as its Postman description."
+                    } else {
+                        "Documentation"
+                    }))
+                    .child(div().flex_1())
+                    .when(!text.trim().is_empty(), |el| {
+                        el.child(
+                            Button::new("docs-toggle")
+                                .xsmall()
+                                .ghost()
+                                .label(if editing { "Preview" } else { "Edit" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.editing_docs = !this.editing_docs;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
-            .child(match self.auth_mode {
-                AuthMode::None => div()
+            .child(if editing {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(Editor::new(&self.description).h_full())
+                    .into_any_element()
+            } else {
+                div()
+                    .id("docs-view")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_4()
+                    .pb_4()
                     .text_sm()
-                    .text_color(muted)
-                    .child("No authentication. Headers from the Headers tab are still sent.")
-                    .into_any_element(),
-                AuthMode::Bearer => v_flex().gap_2().child(field("Token", &self.bearer_token)).into_any_element(),
-                AuthMode::Basic => v_flex()
-                    .gap_2()
-                    .child(field("Username", &self.basic_user))
-                    .child(field("Password", &self.basic_pass))
-                    .into_any_element(),
-                AuthMode::ApiKey => v_flex()
-                    .gap_2()
-                    .child(field("Key name", &self.api_key_name))
-                    .child(field("Value", &self.api_key_value))
-                    .child(
-                        Checkbox::new("api-key-in-query")
-                            .label("Send as query parameter instead of header")
-                            .checked(self.api_key_in_query)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.api_key_in_query = *checked;
-                                this.changed(cx);
-                            })),
-                    )
-                    .into_any_element(),
+                    .child(TextView::markdown("request-docs", text).selectable(true))
+                    .into_any_element()
             })
-            .child(div().text_xs().text_color(muted).child(
-                "Prefer {{variables}} from a secret environment variable. Values typed here are saved \
-                 to the OS credential store, never to collection files, history or logs.",
+            .into_any_element()
+    }
+
+    fn render_examples(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        v_flex()
+            .id("examples")
+            .size_full()
+            .overflow_y_scroll()
+            .p_2()
+            .gap_0p5()
+            .child(div().px_1().pb_1().text_xs().text_color(theme.muted_foreground).child(
+                "Saved responses (documentation). Click one to view it in the response panel; nothing is sent.",
             ))
+            .children(self.examples.iter().enumerate().map(|(ix, e)| {
+                let status = if e.status == 0 {
+                    "—".to_string()
+                } else {
+                    format!("{} {}", e.status, e.status_text)
+                };
+                h_flex()
+                    .id(("example", ix))
+                    .px_2()
+                    .py_1()
+                    .gap_3()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.secondary))
+                    .child(
+                        div()
+                            .w(px(140.))
+                            .flex_none()
+                            .text_sm()
+                            .text_color(crate::style::status_color(e.status, cx))
+                            .child(status),
+                    )
+                    .child(div().text_sm().child(e.name.clone()))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(ShowExample(ix))))
+            }))
             .into_any_element()
     }
 
@@ -636,6 +688,42 @@ fn parse_kv_lines(text: &str, what: &str) -> Result<Vec<KeyValue>, String> {
     Ok(out)
 }
 
+/// Multipart lines: `name=value`, `name=@path` for files, `name=\@text` for a literal `@`.
+fn parse_form_lines(text: &str) -> Result<Vec<FormField>, String> {
+    Ok(parse_kv_lines(text, "Multipart")?
+        .into_iter()
+        .map(|kv| {
+            let mut f = if let Some(path) = kv.value.strip_prefix('@') {
+                FormField::file(kv.name, path.trim())
+            } else if let Some(rest) = kv.value.strip_prefix("\\@") {
+                FormField::text(kv.name, format!("@{rest}"))
+            } else {
+                FormField::text(kv.name, kv.value)
+            };
+            f.enabled = kv.enabled;
+            f
+        })
+        .collect())
+}
+
+fn form_lines(fields: &[FormField]) -> String {
+    let list: Vec<KeyValue> = fields
+        .iter()
+        .map(|f| KeyValue {
+            name: f.name.clone(),
+            value: if f.file {
+                format!("@{}", f.value)
+            } else if f.value.starts_with('@') {
+                format!("\\{}", f.value)
+            } else {
+                f.value.clone()
+            },
+            enabled: f.enabled,
+        })
+        .collect();
+    kv_lines(&list, "=")
+}
+
 fn kv_lines(list: &[KeyValue], sep: &str) -> String {
     let mut out = String::new();
     for kv in list {
@@ -660,16 +748,20 @@ impl Render for RequestPanel {
                 Self::render_lines(&self.headers, "One header per line: Name: value", cx)
             }
             Section::Body => self.render_body(cx),
-            Section::Auth => self.render_auth(cx),
+            Section::Auth => self.auth.clone().into_any_element(),
             Section::Settings => self.render_settings(cx),
+            Section::Docs => self.render_docs(cx),
+            Section::Examples => self.render_examples(cx),
         };
+        let has_docs = !self.description.read(cx).value().trim().is_empty();
+        let example_count = self.examples.len();
         let body_label = match self.body_mode {
             BodyMode::None => "Body".to_string(),
             m => format!("Body · {}", m.label().split(' ').next().unwrap_or("")),
         };
-        let auth_label = match self.auth_mode {
-            AuthMode::None => "Auth".to_string(),
-            m => format!("Auth · {}", m.label().split(' ').next().unwrap_or("")),
+        let auth_label = match self.auth.read(cx).short_label() {
+            None => "Auth".to_string(),
+            Some(m) => format!("Auth · {m}"),
         };
         v_flex()
             .size_full()
@@ -694,13 +786,19 @@ impl Render for RequestPanel {
                             } else {
                                 "Settings ⚠"
                             }))
+                            .child(Tab::new().label(if has_docs { "Docs ●" } else { "Docs" }))
+                            .when(example_count > 0, |bar| {
+                                bar.child(Tab::new().label(format!("Examples {example_count}")))
+                            })
                             .on_click(cx.listener(|this, ix: &usize, _, cx| {
                                 this.section = match ix {
                                     0 => Section::Params,
                                     1 => Section::Headers,
                                     2 => Section::Body,
                                     3 => Section::Auth,
-                                    _ => Section::Settings,
+                                    4 => Section::Settings,
+                                    5 => Section::Docs,
+                                    _ => Section::Examples,
                                 };
                                 cx.notify();
                             })),
@@ -715,6 +813,20 @@ mod tests {
     use super::*;
     // The Kit glob re-exports GPUI's `test` attribute; use the standard one.
     use core::prelude::v1::test;
+
+    #[test]
+    fn form_lines_round_trip() {
+        let fields = vec![
+            FormField::text("note", "hi"),
+            FormField::file("image", "/tmp/a b.png"),
+            FormField::text("at", "@home"),
+        ];
+        assert_eq!(
+            form_lines(&fields),
+            "note=hi\nimage=@/tmp/a b.png\nat=\\@home\n"
+        );
+        assert_eq!(parse_form_lines(&form_lines(&fields)).unwrap(), fields);
+    }
 
     #[test]
     fn kv_line_round_trip() {

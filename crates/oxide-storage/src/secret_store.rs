@@ -69,6 +69,13 @@ pub struct MemoryStore {
     values: Mutex<HashMap<String, String>>,
 }
 
+impl MemoryStore {
+    /// Whether any entry holds this value (for tests).
+    pub fn contains_value(&self, value: &str) -> bool {
+        self.values.lock().unwrap().values().any(|v| v == value)
+    }
+}
+
 impl SecretStore for MemoryStore {
     fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
         Ok(self.values.lock().unwrap().get(key).cloned())
@@ -110,4 +117,10 @@ pub(crate) fn env_key(env_id: &str, var: &str) -> String {
 
 pub(crate) fn collection_key(collection_id: &str, var: &str) -> String {
     format!("collection/{collection_id}/{var}")
+}
+
+/// Credential-store key of an auth secret of a collection (`owner` = "collection-auth")
+/// or folder (`owner` = "folder-auth").
+pub(crate) fn auth_key(owner: &str, id: &str, slot: &str) -> String {
+    format!("{owner}/{id}/{slot}")
 }

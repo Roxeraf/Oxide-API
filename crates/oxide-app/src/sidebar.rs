@@ -14,7 +14,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use oxide_core::collection::{Collection, Folder, Item, SavedRequest, new_id};
+use oxide_core::collection::{Collection, Folder, Item, SavedRequest};
 use oxide_core::{Method, RequestSpec};
 use oxide_storage::Outcome;
 
@@ -267,9 +267,19 @@ pub fn render(ws: &mut Workspace, _window: &mut Window, cx: &mut Context<Workspa
                     .ghost()
                     .xsmall()
                     .label("Import…")
-                    .tooltip("Import a Postman collection or environment, or a cURL command")
+                    .tooltip("Import a Postman collection or environment, or a cURL command (or drop files on the window)")
                     .on_click(
                         cx.listener(|this, _, window, cx| crate::dialogs::import(this, window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("export-all")
+                    .ghost()
+                    .xsmall()
+                    .label("Export…")
+                    .tooltip("Export all collections and environments to a folder, in Postman format")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| crate::dialogs::export_all(this, window, cx)),
                     ),
             )
         })
@@ -307,7 +317,7 @@ pub fn render(ws: &mut Workspace, _window: &mut Window, cx: &mut Context<Workspa
         Some("Nothing matches the filter.")
     } else if mode == SidebarMode::Collections {
         Some(
-            "No collections yet. Save a request with Ctrl+S, create one with +, or import a Postman collection.",
+            "No collections yet. Save a request with Ctrl+S, create one with +, or drop Postman collection files (.json) anywhere on this window.",
         )
     } else if ws.history.is_none() {
         Some("History is off.")
@@ -456,6 +466,13 @@ fn row_menu(
         RowKind::Tree(Target::Folder { .. }) => menu
             .item(item("New request", ws, kind, MenuAction::NewRequest))
             .item(item("New folder…", ws, kind, MenuAction::NewFolder))
+            .item(item(
+                "Settings (auth, docs)…",
+                ws,
+                kind,
+                MenuAction::Settings,
+            ))
+            .item(item("Export to Postman…", ws, kind, MenuAction::Export))
             .separator()
             .item(item("Rename…", ws, kind, MenuAction::Rename))
             .item(item("Duplicate", ws, kind, MenuAction::Duplicate))
@@ -466,6 +483,12 @@ fn row_menu(
             .item(item("New request", ws, kind, MenuAction::NewRequest))
             .item(item("New folder…", ws, kind, MenuAction::NewFolder))
             .item(item("Variables…", ws, kind, MenuAction::Variables))
+            .item(item(
+                "Settings (auth, docs)…",
+                ws,
+                kind,
+                MenuAction::Settings,
+            ))
             .item(item("Export to Postman…", ws, kind, MenuAction::Export))
             .separator()
             .item(item("Rename…", ws, kind, MenuAction::Rename))
@@ -487,6 +510,7 @@ pub enum MenuAction {
     NewRequest,
     NewFolder,
     Variables,
+    Settings,
     Export,
     Reveal,
 }
@@ -549,7 +573,16 @@ impl Workspace {
                 }
             }
             MenuAction::CopyCurl => {
-                if let Some((_, spec, _)) = self.spec_for(kind) {
+                if let Some((_, mut spec, origin)) = self.spec_for(kind) {
+                    if let Some(o) = origin
+                        && let Some(auth) = self
+                            .collections
+                            .iter()
+                            .find(|c| c.id == o.collection_id)
+                            .and_then(|c| c.effective_auth(&o.request_id))
+                    {
+                        spec.auth = auth;
+                    }
                     cx.write_to_clipboard(ClipboardItem::new_string(oxide_core::curl::export(
                         &spec,
                     )));
@@ -566,11 +599,7 @@ impl Workspace {
             },
             MenuAction::NewRequest => {
                 let RowKind::Tree(t) = kind else { return };
-                let request = SavedRequest {
-                    id: new_id(),
-                    name: "New request".into(),
-                    spec: RequestSpec::new(Method::Get, ""),
-                };
+                let request = SavedRequest::new("New request", RequestSpec::new(Method::Get, ""));
                 let origin = Origin {
                     collection_id: t.cid().to_string(),
                     request_id: request.id.clone(),
@@ -608,10 +637,7 @@ impl Workspace {
                                 .collection_mut(t.cid())
                                 .and_then(|c| c.children_mut(&path))
                             {
-                                items.push(Item::Folder(Folder {
-                                    name,
-                                    items: Vec::new(),
-                                }));
+                                items.push(Item::Folder(Folder::new(name)));
                                 this.collapsed.remove(&collapse_key(t.cid(), &path));
                                 this.persist_collection(t.cid(), window, cx);
                                 cx.notify();
@@ -664,10 +690,15 @@ impl Workspace {
                 let cid = t.cid().to_string();
                 crate::dialogs::collection_variables(self, &cid, window, cx);
             }
+            MenuAction::Settings => {
+                let RowKind::Tree(t) = kind else { return };
+                crate::dialogs::item_settings(self, t.clone(), window, cx);
+            }
             MenuAction::Export => {
                 let RowKind::Tree(t) = kind else { return };
                 let cid = t.cid().to_string();
-                crate::dialogs::export_collection(self, &cid, window, cx);
+                let path = t.path().to_vec();
+                crate::dialogs::export_collection(self, &cid, &path, window, cx);
             }
             MenuAction::Reveal => {
                 if let Some(files) = &self.files {
@@ -675,6 +706,40 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    pub(crate) fn apply_item_settings(
+        &mut self,
+        t: &Target,
+        auth: oxide_core::Auth,
+        description: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(c) = self.collection_mut(t.cid()) else {
+            return;
+        };
+        match t {
+            Target::Collection { .. } => {
+                // A collection has nothing to inherit from.
+                c.auth = match auth {
+                    oxide_core::Auth::Inherit => oxide_core::Auth::None,
+                    a => a,
+                };
+                c.description = description;
+            }
+            Target::Folder { path, .. } => match c.item_mut(path) {
+                Some(Item::Folder(f)) => {
+                    f.auth = auth;
+                    f.description = description;
+                }
+                _ => return,
+            },
+            Target::Request { .. } => return,
+        }
+        self.persist_collection(t.cid(), window, cx);
+        self.refresh_all_tab_contexts(cx);
+        cx.notify();
     }
 
     fn rename(&mut self, t: &Target, name: String, window: &mut Window, cx: &mut Context<Self>) {

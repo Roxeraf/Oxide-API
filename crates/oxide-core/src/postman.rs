@@ -4,12 +4,22 @@
 //! report with the item it belongs to. Scripts are never executed; their
 //! presence is reported. Exports never contain credentials: literal secrets
 //! are left empty and listed in the export report.
+//!
+//! Carried over both ways: folders, requests, descriptions, auth on the
+//! collection, folders and requests (with inheritance), OAuth 2.0 settings,
+//! collection variables, path variables, file bodies and saved example responses.
 
 use serde_json::{Map, Value, json};
 
-use crate::collection::{Collection, EnvVar, Environment, Folder, Item, SavedRequest, new_id};
-use crate::model::{ApiKeyLocation, Auth, Body, KeyValue, Method, RequestSettings, RequestSpec};
-use crate::secrets::take_secrets;
+use crate::collection::{
+    Collection, EnvVar, Environment, Example, Folder, Item, SavedRequest, new_id,
+};
+use crate::model::{
+    ApiKeyLocation, Auth, Body, ClientAuthentication, FormField, KeyValue, Method, OAuth2,
+    OAuth2Grant, RequestSettings, RequestSpec, TokenPlacement,
+};
+use crate::resolve::is_sensitive_header_name;
+use crate::secrets::{is_sensitive_query_name, take_auth_secrets, take_secrets};
 
 const SCHEMA_V21: &str = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
 
@@ -63,6 +73,15 @@ fn disabled(v: &Value) -> bool {
     v.get("disabled").and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// A Postman description: a string or `{"content": "...", "type": "text/markdown"}`.
+fn description(node: &Value) -> String {
+    match node.get("description") {
+        Some(Value::Object(o)) => o.get("content").map(s).unwrap_or_default(),
+        Some(v) => s(v),
+        None => String::new(),
+    }
+}
+
 /// Imports a Postman collection export (v2.0/v2.1 JSON).
 pub fn import_collection(json: &str) -> Result<CollectionImport, PostmanError> {
     let root: Value = serde_json::from_str(json).map_err(|e| PostmanError::Json(e.to_string()))?;
@@ -86,14 +105,17 @@ pub fn import_collection(json: &str) -> Result<CollectionImport, PostmanError> {
     let root_path: Vec<String> = Vec::new();
     note_common(&root, &root_path, &mut ctx);
     note_behavior(&root, &root_path, &mut ctx);
-    let root_auth = root
-        .get("auth")
-        .map(|a| convert_auth(a, &root_path, &mut ctx));
 
     let mut collection = Collection::new(name.clone());
-    collection.items = convert_items(items, &root_path, root_auth.as_ref(), &mut ctx);
+    collection.description = description(info);
+    collection.auth = match root.get("auth") {
+        Some(a) => convert_auth(a, &root_path, &mut ctx),
+        None => Auth::None,
+    };
+    collection.items = convert_items(items, &root_path, &mut ctx);
 
     if let Some(vars) = root.get("variable").and_then(Value::as_array) {
+        let mut marked = Vec::new();
         for v in vars {
             let key = v.get("key").map(s).unwrap_or_default();
             if key.is_empty() {
@@ -102,6 +124,10 @@ pub fn import_collection(json: &str) -> Result<CollectionImport, PostmanError> {
             let mut var = EnvVar::new(key, v.get("value").map(s).unwrap_or_default());
             var.enabled = !disabled(v);
             var.secret = v.get("type").and_then(Value::as_str) == Some("secret");
+            if !var.secret && is_sensitive_query_name(&var.name) && !var.value.is_empty() {
+                var.secret = true;
+                marked.push(var.name.clone());
+            }
             collection.variables.push(var);
         }
         if !collection.variables.is_empty() {
@@ -110,6 +136,15 @@ pub fn import_collection(json: &str) -> Result<CollectionImport, PostmanError> {
                 format!(
                     "{} collection variable(s) imported; an active environment's values take precedence",
                     collection.variables.len()
+                ),
+            );
+        }
+        if !marked.is_empty() {
+            ctx.note(
+                &root_path,
+                format!(
+                    "variable(s) {} look like credentials and were marked secret (kept in the OS credential store, not in files)",
+                    marked.join(", ")
                 ),
             );
         }
@@ -196,12 +231,7 @@ fn apply_behavior(node: &Value, settings: &mut RequestSettings, path: &[String],
     }
 }
 
-fn convert_items(
-    items: &[Value],
-    parent: &[String],
-    inherited_auth: Option<&Auth>,
-    ctx: &mut Ctx,
-) -> Vec<Item> {
+fn convert_items(items: &[Value], parent: &[String], ctx: &mut Ctx) -> Vec<Item> {
     let mut out = Vec::new();
     for (ix, item) in items.iter().enumerate() {
         let name = item
@@ -214,28 +244,33 @@ fn convert_items(
         note_common(item, &path, ctx);
         if let Some(children) = item.get("item").and_then(Value::as_array) {
             note_behavior(item, &path, ctx);
-            let own_auth = item.get("auth").map(|a| convert_auth(a, &path, ctx));
-            let auth = own_auth.as_ref().or(inherited_auth);
-            out.push(Item::Folder(Folder {
-                name,
-                items: convert_items(children, &path, auth, ctx),
-            }));
+            let mut folder = Folder::new(name);
+            folder.description = description(item);
+            folder.auth = match item.get("auth") {
+                Some(a) => convert_auth(a, &path, ctx),
+                None => Auth::Inherit,
+            };
+            folder.items = convert_items(children, &path, ctx);
+            out.push(Item::Folder(folder));
         } else if let Some(request) = item.get("request") {
-            let mut spec = convert_request(request, &path, inherited_auth, ctx);
+            let mut spec = convert_request(request, &path, ctx);
             apply_behavior(item, &mut spec.settings, &path, ctx);
-            if let Some(n) = item
-                .get("response")
-                .and_then(Value::as_array)
-                .map(Vec::len)
-                .filter(|n| *n > 0)
-            {
-                ctx.note(&path, format!("{n} saved example response(s) not imported"));
+            let mut saved = SavedRequest::new(name, spec);
+            if let Some(responses) = item.get("response").and_then(Value::as_array) {
+                let mut dropped = 0;
+                saved.examples = responses
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| convert_example(r, i, &mut dropped))
+                    .collect();
+                if dropped > 0 {
+                    ctx.note(
+                        &path,
+                        format!("{dropped} credential value(s) in saved examples were left out"),
+                    );
+                }
             }
-            out.push(Item::Request(SavedRequest {
-                id: new_id(),
-                name,
-                spec,
-            }));
+            out.push(Item::Request(saved));
         } else {
             ctx.note(&path, "item without request or children skipped");
         }
@@ -243,12 +278,59 @@ fn convert_items(
     out
 }
 
-fn convert_request(
-    req: &Value,
-    path: &[String],
-    inherited_auth: Option<&Auth>,
-    ctx: &mut Ctx,
-) -> RequestSpec {
+/// A saved example response. Credentials in it (sensitive headers of the
+/// response or of the original request, secret form fields, auth values) are
+/// dropped and counted in `dropped`: examples are documentation.
+fn convert_example(r: &Value, ix: usize, dropped: &mut usize) -> Example {
+    let name = r
+        .get("name")
+        .map(s)
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| format!("Example {}", ix + 1));
+    let mut headers = Vec::new();
+    for h in r
+        .get("header")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let kv = KeyValue::new(
+            h.get("key").map(s).unwrap_or_default(),
+            h.get("value").map(s).unwrap_or_default(),
+        );
+        if kv.name.is_empty() {
+            continue;
+        }
+        if is_sensitive_header_name(&kv.name) {
+            *dropped += 1;
+        } else {
+            headers.push(kv);
+        }
+    }
+    let request = r.get("originalRequest").filter(|o| !o.is_null()).map(|o| {
+        let mut scratch = Ctx { notes: Vec::new() };
+        let mut spec = convert_request(o, &[], &mut scratch);
+        // Examples never hold credentials.
+        *dropped += take_secrets(&mut spec).len();
+        spec.headers
+            .retain(|h| !h.value.is_empty() || !is_sensitive_header_name(&h.name));
+        spec
+    });
+    Example {
+        name,
+        status: r
+            .get("code")
+            .and_then(Value::as_u64)
+            .map(|c| c.min(u16::MAX as u64) as u16)
+            .unwrap_or(0),
+        status_text: r.get("status").map(s).unwrap_or_default(),
+        headers,
+        body: r.get("body").map(s).unwrap_or_default(),
+        request,
+    }
+}
+
+fn convert_request(req: &Value, path: &[String], ctx: &mut Ctx) -> RequestSpec {
     // A request may be just a URL string.
     if let Value::String(url) = req {
         return RequestSpec::new(Method::Get, url.clone());
@@ -286,26 +368,16 @@ fn convert_request(
         _ => {}
     }
 
+    // No `auth` means "inherit auth from parent" in Postman.
     spec.auth = match req.get("auth") {
         Some(a) => convert_auth(a, path, ctx),
-        None => inherited_auth.cloned().unwrap_or_default(),
+        None => Auth::Inherit,
     };
-    if req.get("auth").is_none() && inherited_auth.is_some_and(|a| *a != Auth::None) {
-        ctx.note(
-            path,
-            "auth inherited from parent was copied into the request",
-        );
-    }
 
     if let Some(body) = req.get("body") {
         spec.body = convert_body(body, &spec.headers, path, ctx);
     }
-    if req
-        .get("description")
-        .is_some_and(|d| !s(d).trim().is_empty())
-    {
-        ctx.note(path, "description not imported");
-    }
+    spec.description = description(req);
     if spec.url.contains("{{$") || spec.headers.iter().any(|h| h.value.contains("{{$")) {
         ctx.note(path, "Postman dynamic variables ({{$...}}) are not supported and will be reported as unresolved");
     }
@@ -337,6 +409,9 @@ fn convert_url(url: Option<&Value>) -> (String, Vec<KeyValue>) {
                 .unwrap_or_default();
             if !raw.is_empty() {
                 return (raw, disabled_params);
+            }
+            if obj.get("host").is_none() && obj.get("path").is_none() {
+                return (String::new(), disabled_params);
             }
             // Reassemble from parts.
             let protocol = obj.get("protocol").map(s).unwrap_or_else(|| "https".into());
@@ -394,6 +469,10 @@ fn convert_path_vars(url: Option<&Value>, raw: &str) -> Vec<KeyValue> {
 }
 
 fn kv_list_get(list: Option<&Value>, key: &str) -> String {
+    // v2.0 exports use an object instead of a key/value list.
+    if let Some(Value::Object(o)) = list {
+        return o.get(key).map(s).unwrap_or_default();
+    }
     list.and_then(Value::as_array)
         .and_then(|l| {
             l.iter()
@@ -427,16 +506,120 @@ fn convert_auth(auth: &Value, path: &[String], ctx: &mut Ctx) -> Auth {
                 },
             }
         }
+        "oauth2" => convert_oauth2(auth.get("oauth2"), path, ctx),
         other => {
             ctx.note(
                 path,
-                format!(
-                    "auth type \"{other}\" is not supported yet; request imported without auth"
-                ),
+                format!("auth type \"{other}\" is not supported yet; imported without auth"),
             );
             Auth::None
         }
     }
+}
+
+fn convert_oauth2(list: Option<&Value>, path: &[String], ctx: &mut Ctx) -> Auth {
+    let get = |k: &str| kv_list_get(list, k);
+    let grant = match get("grant_type").as_str() {
+        "client_credentials" => OAuth2Grant::ClientCredentials,
+        "password_credentials" | "password" => OAuth2Grant::Password,
+        // Postman's default grant is authorization code.
+        "" | "authorization_code" | "authorization_code_with_pkce" | "implicit" => {
+            let g = get("grant_type");
+            let g = if g.is_empty() {
+                "authorization_code"
+            } else {
+                g.as_str()
+            };
+            ctx.note(
+                path,
+                format!(
+                    "OAuth 2.0 grant \"{g}\" is not supported yet (client credentials and password are); imported without auth"
+                ),
+            );
+            return Auth::None;
+        }
+        other => {
+            ctx.note(
+                path,
+                format!("OAuth 2.0 grant \"{other}\" is not supported; imported without auth"),
+            );
+            return Auth::None;
+        }
+    };
+    let mut extra_params = Vec::new();
+    for key in ["audience", "resource"] {
+        let v = get(key);
+        if !v.is_empty() {
+            extra_params.push(KeyValue::new(key, v));
+        }
+    }
+    let mut ignored_params = 0;
+    if let Some(params) = list
+        .and_then(Value::as_array)
+        .and_then(|l| {
+            l.iter()
+                .find(|e| e.get("key").and_then(Value::as_str) == Some("tokenRequestParams"))
+        })
+        .and_then(|e| e.get("value"))
+        .and_then(Value::as_array)
+    {
+        for p in params {
+            let send_as = p
+                .get("send_as")
+                .and_then(Value::as_str)
+                .unwrap_or("request_body");
+            if send_as == "request_body" {
+                let mut kv = KeyValue::new(
+                    p.get("key").map(s).unwrap_or_default(),
+                    p.get("value").map(s).unwrap_or_default(),
+                );
+                kv.enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                if !kv.name.is_empty() {
+                    extra_params.push(kv);
+                }
+            } else {
+                ignored_params += 1;
+            }
+        }
+    }
+    if ignored_params > 0 {
+        ctx.note(
+            path,
+            format!("{ignored_params} OAuth 2.0 token request parameter(s) sent as header or URL parameter not imported"),
+        );
+    }
+    if !get("accessToken").is_empty() {
+        ctx.note(
+            path,
+            "the access token saved in the collection was not imported; a new one is fetched when needed",
+        );
+    }
+    let header_prefix = get("headerPrefix");
+    Auth::OAuth2(OAuth2 {
+        grant,
+        token_url: get("accessTokenUrl"),
+        client_id: get("clientId"),
+        client_secret: get("clientSecret"),
+        username: get("username"),
+        password: get("password"),
+        scope: get("scope"),
+        client_authentication: if get("client_authentication") == "body" {
+            ClientAuthentication::Body
+        } else {
+            ClientAuthentication::BasicHeader
+        },
+        add_token_to: if get("addTokenTo") == "queryParams" {
+            TokenPlacement::Query
+        } else {
+            TokenPlacement::Header
+        },
+        header_prefix: if header_prefix.is_empty() {
+            "Bearer".into()
+        } else {
+            header_prefix
+        },
+        extra_params,
+    })
 }
 
 fn convert_body(body: &Value, headers: &[KeyValue], path: &[String], ctx: &mut Ctx) -> Body {
@@ -448,23 +631,10 @@ fn convert_body(body: &Value, headers: &[KeyValue], path: &[String], ctx: &mut C
         return Body::None;
     }
     let mode = body.get("mode").and_then(Value::as_str).unwrap_or("");
-    let kvs = |key: &str, ctx: &mut Ctx| -> Vec<KeyValue> {
+    let list = |key: &str| -> Vec<Value> {
         body.get(key)
             .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(|e| {
-                        let name = e.get("key").map(s).unwrap_or_default();
-                        if e.get("type").and_then(Value::as_str) == Some("file") {
-                            ctx.note(path, format!("file field \"{name}\" not imported (file parts are not supported yet)"));
-                            return None;
-                        }
-                        let mut kv = KeyValue::new(name, e.get("value").map(s).unwrap_or_default());
-                        kv.enabled = !disabled(e);
-                        Some(kv)
-                    })
-                    .collect()
-            })
+            .cloned()
             .unwrap_or_default()
     };
     match mode {
@@ -493,8 +663,40 @@ fn convert_body(body: &Value, headers: &[KeyValue], path: &[String], ctx: &mut C
                 Body::Text(raw)
             }
         }
-        "urlencoded" => Body::FormUrlEncoded(kvs("urlencoded", ctx)),
-        "formdata" => Body::Multipart(kvs("formdata", ctx)),
+        "urlencoded" => Body::FormUrlEncoded(
+            list("urlencoded")
+                .iter()
+                .map(|e| KeyValue {
+                    name: e.get("key").map(s).unwrap_or_default(),
+                    value: e.get("value").map(s).unwrap_or_default(),
+                    enabled: !disabled(e),
+                })
+                .collect(),
+        ),
+        "formdata" => Body::Multipart(
+            list("formdata")
+                .iter()
+                .map(|e| {
+                    let name = e.get("key").map(s).unwrap_or_default();
+                    let mut field = if e.get("type").and_then(Value::as_str) == Some("file") {
+                        let src = file_src(e.get("src"));
+                        if src.is_empty() {
+                            ctx.note(
+                                path,
+                                format!(
+                                    "file field \"{name}\" has no file; choose one before sending"
+                                ),
+                            );
+                        }
+                        FormField::file(name, src)
+                    } else {
+                        FormField::text(name, e.get("value").map(s).unwrap_or_default())
+                    };
+                    field.enabled = !disabled(e);
+                    field
+                })
+                .collect(),
+        ),
         "graphql" => {
             let gql = body.get("graphql");
             let query = gql.and_then(|g| g.get("query")).map(s).unwrap_or_default();
@@ -511,8 +713,16 @@ fn convert_body(body: &Value, headers: &[KeyValue], path: &[String], ctx: &mut C
             Body::Json(serde_json::json!({"query": query, "variables": variables}).to_string())
         }
         "file" => {
-            ctx.note(path, "binary file body not imported");
-            Body::None
+            let src = file_src(body.get("file").and_then(|f| f.get("src")));
+            if src.is_empty() {
+                ctx.note(path, "binary body has no file; choose one before sending");
+            } else {
+                ctx.note(
+                    path,
+                    format!("binary body reads the file {src}; check that the path exists on this computer"),
+                );
+            }
+            Body::Binary(src)
         }
         other => {
             ctx.note(
@@ -521,6 +731,15 @@ fn convert_body(body: &Value, headers: &[KeyValue], path: &[String], ctx: &mut C
             );
             Body::None
         }
+    }
+}
+
+/// A Postman file `src`: a path, or a list of paths (only the first is kept).
+fn file_src(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::Array(a)) => a.first().map(s).unwrap_or_default(),
+        Some(v) => s(v),
+        None => String::new(),
     }
 }
 
@@ -560,28 +779,114 @@ pub struct Export {
     pub notes: Vec<ImportNote>,
 }
 
+/// What to include in an export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportOptions {
+    /// Saved example responses (can make the file much larger).
+    pub include_examples: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            include_examples: true,
+        }
+    }
+}
+
 /// Exports a collection as Postman Collection v2.1 JSON.
 ///
-/// Literal secrets (auth values, sensitive headers and query parameters, secret
-/// collection variables) are exported empty and reported; `{{variable}}`
-/// references are kept.
+/// Literal secrets (auth values, sensitive headers, query parameters and form
+/// fields, secret collection variables) are exported empty and reported;
+/// `{{variable}}` references are kept.
 pub fn export_collection(collection: &Collection) -> Export {
+    export_collection_with(collection, ExportOptions::default())
+}
+
+pub fn export_collection_with(collection: &Collection, options: ExportOptions) -> Export {
+    export_tree(
+        &collection.id,
+        &collection.name,
+        &collection.description,
+        &collection.auth,
+        &collection.variables,
+        &collection.items,
+        options,
+    )
+}
+
+/// Exports the folder at `folder_path` as a collection of its own. The auth
+/// its requests inherit becomes the collection's auth; the collection's
+/// variables are included. `None` if the path is not a folder.
+pub fn export_folder(
+    collection: &Collection,
+    folder_path: &[usize],
+    options: ExportOptions,
+) -> Option<Export> {
+    let Item::Folder(f) = collection.item(folder_path)? else {
+        return None;
+    };
+    let auth = collection.inherited_auth(folder_path);
+    Some(export_tree(
+        &new_id(),
+        &f.name,
+        &f.description,
+        &auth,
+        &collection.variables,
+        &f.items,
+        options,
+    ))
+}
+
+fn export_tree(
+    id: &str,
+    name: &str,
+    description: &str,
+    auth: &Auth,
+    variables: &[EnvVar],
+    items: &[Item],
+    options: ExportOptions,
+) -> Export {
     let mut ctx = Ctx { notes: Vec::new() };
     let root_path: Vec<String> = Vec::new();
-    let items = export_items(&collection.items, &root_path, &mut ctx);
+    let items = export_items(items, &root_path, options, &mut ctx);
+    let mut info = json!({"_postman_id": id, "name": name, "schema": SCHEMA_V21});
+    if !description.is_empty() {
+        info["description"] = Value::String(description.into());
+    }
     let mut root = Map::new();
-    root.insert(
-        "info".into(),
-        json!({"_postman_id": collection.id, "name": collection.name, "schema": SCHEMA_V21}),
-    );
+    root.insert("info".into(), info);
     root.insert("item".into(), Value::Array(items));
-    if !collection.variables.is_empty() {
-        let vars = export_vars(&collection.variables, &root_path, &mut ctx, false);
+    // At the top, "inherit" has nothing to inherit from: same as no auth.
+    if let Some(auth) = export_parent_auth(auth, &root_path, &mut ctx) {
+        root.insert("auth".into(), auth);
+    }
+    if !variables.is_empty() {
+        let vars = export_vars(variables, &root_path, &mut ctx, false);
         root.insert("variable".into(), Value::Array(vars));
     }
     Export {
         json: to_pretty(&Value::Object(root)),
         notes: ctx.notes,
+    }
+}
+
+/// Collection or folder auth without literal secrets; `None` for inherit/none.
+fn export_parent_auth(auth: &Auth, path: &[String], ctx: &mut Ctx) -> Option<Value> {
+    let mut auth = auth.clone();
+    let removed: Vec<String> = take_auth_secrets(&mut auth)
+        .into_iter()
+        .map(|(slot, _)| slot)
+        .collect();
+    if !removed.is_empty() {
+        ctx.note(
+            path,
+            format!("secret value(s) left empty: {}", removed.join(", ")),
+        );
+    }
+    match auth {
+        Auth::Inherit | Auth::None => None,
+        other => export_auth(&other),
     }
 }
 
@@ -639,7 +944,12 @@ fn export_vars(vars: &[EnvVar], path: &[String], ctx: &mut Ctx, env_format: bool
     out
 }
 
-fn export_items(items: &[Item], parent: &[String], ctx: &mut Ctx) -> Vec<Value> {
+fn export_items(
+    items: &[Item],
+    parent: &[String],
+    options: ExportOptions,
+    ctx: &mut Ctx,
+) -> Vec<Value> {
     items
         .iter()
         .map(|item| {
@@ -647,9 +957,22 @@ fn export_items(items: &[Item], parent: &[String], ctx: &mut Ctx) -> Vec<Value> 
             path.push(item.name().to_string());
             match item {
                 Item::Folder(f) => {
-                    json!({"name": f.name, "item": export_items(&f.items, &path, ctx)})
+                    let mut o = json!({"name": f.name, "item": export_items(&f.items, &path, options, ctx)});
+                    if !f.description.is_empty() {
+                        o["description"] = Value::String(f.description.clone());
+                    }
+                    match &f.auth {
+                        Auth::Inherit => {}
+                        Auth::None => o["auth"] = json!({"type": "noauth"}),
+                        auth => {
+                            if let Some(a) = export_parent_auth(auth, &path, ctx) {
+                                o["auth"] = a;
+                            }
+                        }
+                    }
+                    o
                 }
-                Item::Request(r) => export_request(r, &path, ctx),
+                Item::Request(r) => export_request(r, &path, options, ctx),
             }
         })
         .collect()
@@ -670,8 +993,82 @@ fn kv_entries(list: &[KeyValue], with_type: bool) -> Vec<Value> {
         .collect()
 }
 
-fn export_request(r: &SavedRequest, path: &[String], ctx: &mut Ctx) -> Value {
-    let mut spec = r.spec.clone();
+fn export_request(
+    r: &SavedRequest,
+    path: &[String],
+    options: ExportOptions,
+    ctx: &mut Ctx,
+) -> Value {
+    let req = request_value(&r.spec, path, ctx);
+    let spec = &r.spec;
+    let mut item = Map::new();
+    item.insert("name".into(), Value::String(r.name.clone()));
+    let defaults = RequestSettings::default();
+    let s = &spec.settings;
+    let mut behavior = Map::new();
+    if !s.verify_tls {
+        behavior.insert("strictSSL".into(), Value::Bool(false));
+    }
+    if s.follow_redirects != defaults.follow_redirects {
+        behavior.insert("followRedirects".into(), Value::Bool(s.follow_redirects));
+    }
+    if s.max_redirects != defaults.max_redirects {
+        behavior.insert("maxRedirects".into(), json!(s.max_redirects));
+    }
+    if !behavior.is_empty() {
+        item.insert("protocolProfileBehavior".into(), Value::Object(behavior));
+    }
+    if s.timeout != defaults.timeout {
+        ctx.note(
+            path,
+            format!(
+                "timeout ({} ms) not exported: Postman has no per-request timeout",
+                s.timeout.as_millis()
+            ),
+        );
+    }
+    if s.max_body_bytes != defaults.max_body_bytes {
+        ctx.note(path, "response size limit not exported");
+    }
+    item.insert("request".into(), req);
+    if options.include_examples && !r.examples.is_empty() {
+        let examples = r
+            .examples
+            .iter()
+            .map(|e| export_example(e, path, ctx))
+            .collect();
+        item.insert("response".into(), Value::Array(examples));
+    }
+    Value::Object(item)
+}
+
+fn export_example(e: &Example, path: &[String], ctx: &mut Ctx) -> Value {
+    let json_body = e.content_type().is_some_and(|c| c.contains("json"));
+    let mut o = json!({
+        "name": e.name,
+        "status": e.status_text,
+        "code": e.status,
+        "_postman_previewlanguage": if json_body { "json" } else { "text" },
+        "header": kv_entries(&e.headers, false),
+        "cookie": [],
+        "body": e.body,
+    });
+    if let Some(req) = &e.request {
+        let mut scratch = Ctx { notes: Vec::new() };
+        o["originalRequest"] = request_value(req, path, &mut scratch);
+        ctx.notes.extend(
+            scratch
+                .notes
+                .into_iter()
+                .filter(|n| n.message.starts_with("secret")),
+        );
+    }
+    o
+}
+
+/// The `request` object of an item (also used for examples' `originalRequest`).
+fn request_value(spec: &RequestSpec, path: &[String], ctx: &mut Ctx) -> Value {
+    let mut spec = spec.clone();
     let removed: Vec<String> = take_secrets(&mut spec)
         .into_iter()
         .map(|(slot, _)| slot)
@@ -731,51 +1128,80 @@ fn export_request(r: &SavedRequest, path: &[String], ctx: &mut Ctx) -> Value {
         "header".into(),
         Value::Array(kv_entries(&spec.headers, false)),
     );
-    if let Some(auth) = export_auth(&spec.auth) {
-        req.insert("auth".into(), auth);
+    // Postman reads a missing `auth` as "inherit from parent".
+    match &spec.auth {
+        Auth::Inherit => {}
+        Auth::None => {
+            req.insert("auth".into(), json!({"type": "noauth"}));
+        }
+        auth => {
+            if let Some(a) = export_auth(auth) {
+                req.insert("auth".into(), a);
+            }
+        }
     }
     if let Some(body) = export_body(&spec.body) {
         req.insert("body".into(), body);
     }
     req.insert("url".into(), url);
-
-    let mut item = Map::new();
-    item.insert("name".into(), Value::String(r.name.clone()));
-    let defaults = RequestSettings::default();
-    let s = &spec.settings;
-    let mut behavior = Map::new();
-    if !s.verify_tls {
-        behavior.insert("strictSSL".into(), Value::Bool(false));
-    }
-    if s.follow_redirects != defaults.follow_redirects {
-        behavior.insert("followRedirects".into(), Value::Bool(s.follow_redirects));
-    }
-    if s.max_redirects != defaults.max_redirects {
-        behavior.insert("maxRedirects".into(), json!(s.max_redirects));
-    }
-    if !behavior.is_empty() {
-        item.insert("protocolProfileBehavior".into(), Value::Object(behavior));
-    }
-    if s.timeout != defaults.timeout {
-        ctx.note(
-            path,
-            format!(
-                "timeout ({} ms) not exported: Postman has no per-request timeout",
-                s.timeout.as_millis()
-            ),
+    if !spec.description.is_empty() {
+        req.insert(
+            "description".into(),
+            Value::String(spec.description.clone()),
         );
     }
-    if s.max_body_bytes != defaults.max_body_bytes {
-        ctx.note(path, "response size limit not exported");
-    }
-    item.insert("request".into(), Value::Object(req));
-    Value::Object(item)
+    Value::Object(req)
 }
 
 fn export_auth(auth: &Auth) -> Option<Value> {
     let entry = |k: &str, v: &str| json!({"key": k, "value": v, "type": "string"});
     match auth {
-        Auth::None => None,
+        Auth::None | Auth::Inherit => None,
+        Auth::OAuth2(o) => {
+            let mut list = vec![
+                entry(
+                    "grant_type",
+                    match o.grant {
+                        OAuth2Grant::ClientCredentials => "client_credentials",
+                        OAuth2Grant::Password => "password_credentials",
+                    },
+                ),
+                entry("accessTokenUrl", &o.token_url),
+                entry("clientId", &o.client_id),
+                entry("clientSecret", &o.client_secret),
+            ];
+            if o.grant == OAuth2Grant::Password {
+                list.push(entry("username", &o.username));
+                list.push(entry("password", &o.password));
+            }
+            if !o.scope.is_empty() {
+                list.push(entry("scope", &o.scope));
+            }
+            list.push(entry(
+                "client_authentication",
+                match o.client_authentication {
+                    ClientAuthentication::BasicHeader => "header",
+                    ClientAuthentication::Body => "body",
+                },
+            ));
+            list.push(entry(
+                "addTokenTo",
+                match o.add_token_to {
+                    TokenPlacement::Header => "header",
+                    TokenPlacement::Query => "queryParams",
+                },
+            ));
+            list.push(entry("headerPrefix", &o.header_prefix));
+            if !o.extra_params.is_empty() {
+                let params: Vec<Value> = o
+                    .extra_params
+                    .iter()
+                    .map(|kv| json!({"key": kv.name, "value": kv.value, "enabled": kv.enabled, "send_as": "request_body"}))
+                    .collect();
+                list.push(json!({"key": "tokenRequestParams", "value": params, "type": "any"}));
+            }
+            Some(json!({"type": "oauth2", "oauth2": list}))
+        }
         Auth::Bearer { token } => {
             Some(json!({"type": "bearer", "bearer": [entry("token", token)]}))
         }
@@ -810,9 +1236,24 @@ fn export_body(body: &Body) -> Option<Value> {
         Body::FormUrlEncoded(list) => {
             Some(json!({"mode": "urlencoded", "urlencoded": kv_entries(list, false)}))
         }
-        Body::Multipart(list) => {
-            Some(json!({"mode": "formdata", "formdata": kv_entries(list, true)}))
+        Body::Multipart(fields) => {
+            let list: Vec<Value> = fields
+                .iter()
+                .map(|f| {
+                    let mut o = if f.file {
+                        json!({"key": f.name, "type": "file", "src": f.value})
+                    } else {
+                        json!({"key": f.name, "value": f.value, "type": "text"})
+                    };
+                    if !f.enabled {
+                        o["disabled"] = Value::Bool(true);
+                    }
+                    o
+                })
+                .collect();
+            Some(json!({"mode": "formdata", "formdata": list}))
         }
+        Body::Binary(path) => Some(json!({"mode": "file", "file": {"src": path}})),
     }
 }
 
@@ -863,13 +1304,16 @@ mod tests {
         assert_eq!(list.spec.url, "{{base_url}}/orders?page=1");
         assert_eq!(list.spec.headers.len(), 2);
         assert!(!list.spec.headers[1].enabled);
-        // Inherited collection auth.
+        // Collection auth stays on the collection; the request inherits it.
+        assert_eq!(list.spec.auth, Auth::Inherit);
         assert_eq!(
-            list.spec.auth,
-            Auth::Bearer {
+            r.collection.effective_auth(&list.id),
+            Some(Auth::Bearer {
                 token: "{{token}}".into()
-            }
+            })
         );
+        assert_eq!(list.examples.len(), 1);
+        assert_eq!(list.examples[0].name, "example");
 
         let Item::Request(create) = &orders.items[1] else {
             panic!()
@@ -890,7 +1334,10 @@ mod tests {
         assert_eq!(upload.spec.auth, Auth::None);
         assert_eq!(
             upload.spec.body,
-            Body::Multipart(vec![KeyValue::new("note", "hi")])
+            Body::Multipart(vec![
+                FormField::text("note", "hi"),
+                FormField::file("file", "/tmp/a")
+            ])
         );
 
         assert_eq!(
@@ -909,7 +1356,6 @@ mod tests {
             has("Orders / Create order: test script not imported"),
             "{text:#?}"
         );
-        assert!(has("Orders / List orders: 1 saved example"), "{text:#?}");
         let Item::Request(list) = &orders.items[0] else {
             panic!()
         };
@@ -922,11 +1368,268 @@ mod tests {
                 enabled: false
             }]
         );
-        assert!(has("Orders / Upload: auth type \"oauth2\""), "{text:#?}");
-        assert!(has("Orders / Upload: file field \"file\""), "{text:#?}");
+        assert!(
+            has("Orders / Upload: OAuth 2.0 grant \"authorization_code\" is not supported yet"),
+            "{text:#?}"
+        );
         assert!(!has("path variables"), "{text:#?}");
         assert_eq!(upload.spec.path_vars, vec![KeyValue::new("id", "1")]);
         assert!(has("collection variable(s) imported;"), "{text:#?}");
+    }
+
+    /// Shaped like real ERP interface collections: OAuth 2.0 password grant on
+    /// the collection, a login request with a password in its form body,
+    /// documentation, many examples, a binary upload, empty collection scripts.
+    const ERP: &str = r##"{
+      "info": {"name": "ERP interface", "description": "# Interface\nSee **POST[]**.",
+               "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+      "auth": {"type": "oauth2", "oauth2": [
+        {"key": "clientId", "value": "interface.app", "type": "string"},
+        {"key": "password", "value": "{{password}}", "type": "string"},
+        {"key": "username", "value": "{{username}}", "type": "string"},
+        {"key": "accessTokenUrl", "value": "{{baseUrl}}/auth/v1/login/", "type": "string"},
+        {"key": "grant_type", "value": "password_credentials", "type": "string"},
+        {"key": "addTokenTo", "value": "header", "type": "string"}]},
+      "event": [{"listen": "prerequest", "script": {"type": "text/javascript", "exec": [""]}},
+                {"listen": "test", "script": {"type": "text/javascript", "exec": [""]}}],
+      "variable": [{"key": "baseUrl", "value": "https://erp.example.test"},
+                   {"key": "username", "value": "api-user", "type": "string"},
+                   {"key": "password", "value": "not-a-real-password", "type": "string"}],
+      "item": [
+        {"name": "auth", "description": "Login endpoints", "item": [
+          {"name": "Get access token", "request": {
+            "auth": {"type": "noauth"},
+            "method": "POST", "header": [],
+            "body": {"mode": "urlencoded", "urlencoded": [
+              {"key": "grant_type", "value": "password"},
+              {"key": "username", "value": "{{username}}"},
+              {"key": "password", "value": "literal-login-password"}]},
+            "url": {"raw": "{{baseUrl}}/auth/v1/login/", "host": ["{{baseUrl}}"], "path": ["auth", "v1", "login", ""]},
+            "description": "Returns a token."},
+           "response": [{"name": "Created", "status": "Created", "code": 201,
+             "_postman_previewlanguage": "json",
+             "header": [{"key": "Content-Type", "value": "application/json"},
+                        {"key": "Set-Cookie", "value": "session=abc"}],
+             "cookie": [], "body": "{\"access_token\": \"x\"}",
+             "originalRequest": {"method": "POST", "header": [],
+               "body": {"mode": "urlencoded", "urlencoded": [{"key": "password", "value": "literal-login-password"}]},
+               "url": {"raw": "{{baseUrl}}/auth/v1/login/"}}}]}]},
+        {"name": "items", "item": [
+          {"name": "Upload image", "request": {"method": "POST", "header": [],
+            "body": {"mode": "file", "file": {"src": "/C:/Users/someone/image.jpg"}},
+            "url": {"raw": "{{baseUrl}}/items/:item/image/", "variable": [{"key": "item", "value": "4711"}]}},
+           "response": []},
+          {"name": "Get item", "request": {"method": "GET",
+            "auth": {"type": "bearer", "bearer": [{"key": "token", "value": "{{token}}", "type": "string"}]},
+            "header": [{"key": "Accept", "value": "application/json"}],
+            "url": {"raw": "{{baseUrl}}/items/:item", "variable": [{"key": "item", "value": "4711"}]}},
+           "response": [{"name": "Not found", "code": 404, "status": "Not Found", "header": null, "body": null,
+                         "originalRequest": {"method": "GET", "header": [], "url": {"raw": "{{baseUrl}}/items/0"}}}]}
+        ]}
+      ]
+    }"##;
+
+    #[test]
+    fn erp_style_collection_imports_completely() {
+        let r = import_collection(ERP).unwrap();
+        let c = &r.collection;
+        assert_eq!(c.description, "# Interface\nSee **POST[]**.");
+        let Auth::OAuth2(o) = &c.auth else {
+            panic!("{:?}", c.auth)
+        };
+        assert_eq!(o.grant, OAuth2Grant::Password);
+        assert_eq!(o.token_url, "{{baseUrl}}/auth/v1/login/");
+        assert_eq!(o.client_id, "interface.app");
+        assert_eq!(o.username, "{{username}}");
+        assert_eq!(o.client_authentication, ClientAuthentication::BasicHeader);
+        assert_eq!(o.add_token_to, TokenPlacement::Header);
+
+        let Item::Folder(auth) = &c.items[0] else {
+            panic!()
+        };
+        assert_eq!(auth.description, "Login endpoints");
+        assert_eq!(auth.auth, Auth::Inherit);
+        let Item::Request(login) = &auth.items[0] else {
+            panic!()
+        };
+        assert_eq!(login.spec.auth, Auth::None, "noauth is kept");
+        assert_eq!(login.spec.description, "Returns a token.");
+        assert_eq!(login.examples.len(), 1);
+        let ex = &login.examples[0];
+        assert_eq!((ex.status, ex.status_text.as_str()), (201, "Created"));
+        assert_eq!(
+            ex.headers,
+            vec![KeyValue::new("Content-Type", "application/json")]
+        );
+        let ex_req = ex.request.as_ref().unwrap();
+        assert_eq!(
+            ex_req.body,
+            Body::FormUrlEncoded(vec![KeyValue::new("password", "")]),
+            "examples never keep credentials"
+        );
+
+        let Item::Folder(items) = &c.items[1] else {
+            panic!()
+        };
+        let Item::Request(upload) = &items.items[0] else {
+            panic!()
+        };
+        assert_eq!(
+            upload.spec.body,
+            Body::Binary("/C:/Users/someone/image.jpg".into())
+        );
+        assert_eq!(upload.spec.path_vars, vec![KeyValue::new("item", "4711")]);
+        assert_eq!(c.effective_auth(&upload.id), Some(c.auth.clone()));
+        let Item::Request(get) = &items.items[1] else {
+            panic!()
+        };
+        assert!(matches!(get.spec.auth, Auth::Bearer { .. }));
+        assert_eq!(get.examples[0].status, 404);
+        assert_eq!(get.examples[0].body, "");
+
+        let pw = c.variables.iter().find(|v| v.name == "password").unwrap();
+        assert!(pw.secret, "credential-like variables become secret");
+        assert!(
+            !c.variables
+                .iter()
+                .find(|v| v.name == "username")
+                .unwrap()
+                .secret
+        );
+
+        let text: Vec<String> = r
+            .notes
+            .iter()
+            .map(|n| format!("{}: {}", n.location, n.message))
+            .collect();
+        assert!(
+            !text.iter().any(|t| t.contains("script")),
+            "empty scripts are not reported: {text:#?}"
+        );
+        assert!(
+            text.iter().any(|t| t.contains("marked secret")),
+            "{text:#?}"
+        );
+        assert!(
+            text.iter()
+                .any(|t| t.contains("2 credential value(s) in saved examples")),
+            "{text:#?}"
+        );
+        assert!(
+            text.iter()
+                .any(|t| t.contains("binary body reads the file")),
+            "{text:#?}"
+        );
+        assert!(
+            !text.iter().any(|t| t.contains("not imported")),
+            "{text:#?}"
+        );
+    }
+
+    #[test]
+    fn erp_style_collection_round_trips() {
+        let original = import_collection(ERP).unwrap().collection;
+        let e = export_collection(&original);
+        assert!(!e.json.contains("literal-login-password"));
+        assert!(!e.json.contains("not-a-real-password"));
+        let v: Value = serde_json::from_str(&e.json).unwrap();
+        assert_eq!(v["auth"]["type"], "oauth2");
+        assert_eq!(v["item"][0]["item"][0]["request"]["auth"]["type"], "noauth");
+        assert!(
+            v["item"][1]["item"][0]["request"].get("auth").is_none(),
+            "inherit = no auth key"
+        );
+        assert_eq!(
+            v["item"][1]["item"][0]["request"]["body"]["file"]["src"],
+            "/C:/Users/someone/image.jpg"
+        );
+        assert_eq!(v["item"][0]["item"][0]["response"][0]["code"], 201);
+
+        let back = import_collection(&e.json).unwrap().collection;
+        assert_eq!(back.description, original.description);
+        assert_eq!(back.auth, original.auth);
+        let strip = |c: &Collection| {
+            let mut out = Vec::new();
+            c.for_each_request(|p, r| {
+                let mut spec = r.spec.clone();
+                take_secrets(&mut spec);
+                out.push((p.join("/"), r.name.clone(), spec, r.examples.clone()));
+            });
+            out
+        };
+        assert_eq!(strip(&back), strip(&original));
+        let Item::Folder(f) = &back.items[0] else {
+            panic!()
+        };
+        assert_eq!(f.description, "Login endpoints");
+
+        let small = export_collection_with(
+            &original,
+            ExportOptions {
+                include_examples: false,
+            },
+        );
+        assert!(!small.json.contains("\"response\""));
+
+        let folder = export_folder(&original, &[1], ExportOptions::default()).unwrap();
+        let fv: Value = serde_json::from_str(&folder.json).unwrap();
+        assert_eq!(fv["info"]["name"], "items");
+        assert_eq!(
+            fv["auth"]["type"], "oauth2",
+            "the inherited auth comes along"
+        );
+        assert_eq!(fv["item"].as_array().unwrap().len(), 2);
+        assert!(export_folder(&original, &[1, 0], ExportOptions::default()).is_none());
+    }
+
+    #[test]
+    fn oauth2_client_credentials_options_round_trip() {
+        let mut c = Collection::new("CC");
+        c.auth = Auth::OAuth2(OAuth2 {
+            grant: OAuth2Grant::ClientCredentials,
+            token_url: "https://id.test/token".into(),
+            client_id: "app".into(),
+            client_secret: "{{client_secret}}".into(),
+            scope: "a b".into(),
+            client_authentication: ClientAuthentication::Body,
+            add_token_to: TokenPlacement::Query,
+            header_prefix: "Token".into(),
+            extra_params: vec![KeyValue::new("audience", "api")],
+            ..OAuth2::default()
+        });
+        let mut folder = Folder::new("F");
+        folder.auth = Auth::OAuth2(OAuth2 {
+            client_secret: "literal".into(),
+            ..OAuth2::default()
+        });
+        c.items = vec![Item::Folder(folder)];
+        let e = export_collection(&c);
+        assert!(!e.json.contains("literal"));
+        assert!(
+            e.notes
+                .iter()
+                .any(|n| n.location == "F" && n.message.contains("auth.client_secret"))
+        );
+        let back = import_collection(&e.json).unwrap().collection;
+        assert_eq!(back.auth, c.auth);
+        let Item::Folder(f) = &back.items[0] else {
+            panic!()
+        };
+        let Auth::OAuth2(o) = &f.auth else { panic!() };
+        assert_eq!(o.client_secret, "");
+    }
+
+    #[test]
+    fn request_without_url_stays_empty() {
+        let json = r#"{"info": {"name": "x"}, "item": [{"name": "Draft", "request": {"method": "GET", "header": []}}]}"#;
+        let c = import_collection(json).unwrap().collection;
+        let back = import_collection(&export_collection(&c).json)
+            .unwrap()
+            .collection;
+        let Item::Request(r) = &back.items[0] else {
+            panic!()
+        };
+        assert_eq!(r.spec.url, "");
     }
 
     #[test]
@@ -1020,20 +1723,10 @@ mod tests {
             value: "{{api_key}}".into(),
             location: ApiKeyLocation::Query,
         };
-        let req = |name: &str, spec| {
-            Item::Request(SavedRequest {
-                id: new_id(),
-                name: name.into(),
-                spec,
-            })
-        };
-        c.items = vec![
-            Item::Folder(Folder {
-                name: "Orders".into(),
-                items: vec![req("List", list), req("Create", create)],
-            }),
-            req("Purge", form),
-        ];
+        let req = |name: &str, spec| Item::Request(SavedRequest::new(name, spec));
+        let mut orders = Folder::new("Orders");
+        orders.items = vec![req("List", list), req("Create", create)];
+        c.items = vec![Item::Folder(orders), req("Purge", form)];
         c.variables = vec![
             EnvVar::new("page_size", "20"),
             EnvVar::secret("partner_key", "collection-secret"),

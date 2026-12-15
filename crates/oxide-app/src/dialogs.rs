@@ -19,9 +19,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use oxide_core::RequestSpec;
 use oxide_core::collection::{Collection, EnvVar, Environment, Item};
 use oxide_core::postman::{Export, ImportNote};
+use oxide_core::{Auth, RequestSpec};
 
 use crate::request_tab::RequestTab;
 use crate::sidebar::Target;
@@ -579,6 +579,7 @@ impl Render for EnvEditor {
                                         format!("environment \"{}\"", env.name),
                                         export_file_name(&env.name, "postman_environment.json"),
                                         export,
+                                        None,
                                         window,
                                         cx,
                                     );
@@ -748,6 +749,160 @@ pub fn collection_variables(
     });
 }
 
+// ---- collection and folder settings ----------------------------------------
+
+struct SettingsForm {
+    workspace: WeakEntity<Workspace>,
+    target: Target,
+    auth: Entity<crate::auth_editor::AuthEditor>,
+    description: Entity<EditorState>,
+}
+
+impl Render for SettingsForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let this = cx.entity().downgrade();
+        let is_folder = !matches!(self.target, Target::Collection { .. });
+        v_flex()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Authorization"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if is_folder {
+                        "Requests in this folder that use \"Inherit\" are sent with this auth."
+                    } else {
+                        "Requests and folders that use \"Inherit\" are sent with this auth. \
+                 Credentials are kept in the system keychain, not in the collection files."
+                    }),
+            )
+            .child(
+                div()
+                    .id("settings-auth")
+                    .max_h(px(380.))
+                    .overflow_y_scroll()
+                    .child(self.auth.clone()),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Documentation (Markdown)"),
+            )
+            .child(
+                div()
+                    .h(px(140.))
+                    .child(Editor::new(&self.description).h_full()),
+            )
+            .child(footer(close, "Save", false, move |window, cx| {
+                this.update(cx, |f, cx| {
+                    let auth = f.auth.read(cx).auth(cx);
+                    let description = f.description.read(cx).value().to_string();
+                    let target = f.target.clone();
+                    close(window, cx);
+                    f.workspace
+                        .update(cx, |ws, cx| {
+                            ws.apply_item_settings(&target, auth, description, window, cx)
+                        })
+                        .ok();
+                })
+                .ok();
+            }))
+    }
+}
+
+/// Auth and documentation of a collection or folder.
+pub fn item_settings(
+    ws: &mut Workspace,
+    target: Target,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(c) = ws.collections.iter().find(|c| c.id == target.cid()) else {
+        return;
+    };
+    let (title, auth, description, hint) = match &target {
+        Target::Collection { .. } => (
+            format!("Collection settings · {}", c.name),
+            c.auth.clone(),
+            c.description.clone(),
+            None,
+        ),
+        Target::Folder { path, .. } => match c.item(path) {
+            Some(Item::Folder(f)) => {
+                let parent = &path[..path.len() - 1];
+                let source = c.inherited_auth_source(parent);
+                let hint = match c.inherited_auth(parent) {
+                    Auth::None | Auth::Inherit => {
+                        format!("Inherits from {source}, which has no auth.")
+                    }
+                    a => format!("Uses {} from {source}.", a.label()),
+                };
+                (
+                    format!("Folder settings · {}", f.name),
+                    f.auth.clone(),
+                    f.description.clone(),
+                    Some(hint),
+                )
+            }
+            _ => return,
+        },
+        Target::Request { .. } => return,
+    };
+    let services = ws.services.clone();
+    let origin_cid = c.id.clone();
+    let ws_weak = cx.entity().downgrade();
+    let vars: crate::auth_editor::VarsFn = Rc::new(move |cx: &App| {
+        ws_weak
+            .upgrade()
+            .and_then(|w| {
+                let w = w.read(cx);
+                let c = w.collections.iter().find(|c| c.id == origin_cid)?;
+                Some(oxide_core::collection::layered_variables(
+                    Some(c),
+                    w.active_environment(),
+                ))
+            })
+            .unwrap_or_default()
+    });
+    let is_folder = hint.is_some();
+    let workspace = cx.entity().downgrade();
+    let form = cx.new(|cx| {
+        let auth_editor = cx.new(|cx| {
+            let mut e = crate::auth_editor::AuthEditor::new(services, is_folder, window, cx);
+            e.set_vars(vars);
+            e.set_inherit_hint(hint, cx);
+            e.load(&auth, window, cx);
+            e
+        });
+        let description_editor = cx.new(|cx| {
+            let mut e = EditorState::new(window, cx)
+                .language("plaintext")
+                .placeholder("What this collection or folder is for, how to log in, …");
+            e.set_value(description, window, cx);
+            e
+        });
+        cx.observe(&description_editor, |_, _, cx| cx.notify())
+            .detach();
+        cx.observe(&auth_editor, |_, _, cx| cx.notify()).detach();
+        SettingsForm {
+            workspace,
+            target,
+            auth: auth_editor,
+            description: description_editor,
+        }
+    });
+    window.open_dialog(cx, move |dialog, _, _| {
+        dialog.title(title.clone()).w(px(680.)).child(form.clone())
+    });
+}
+
 // ---- import ------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -769,7 +924,7 @@ struct ImportForm {
 const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
 
 enum Imported {
-    Collection(oxide_core::postman::CollectionImport),
+    Collection(Box<oxide_core::postman::CollectionImport>),
     Environment(Environment),
 }
 
@@ -785,7 +940,7 @@ fn import_file(path: PathBuf) -> Result<Imported, String> {
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     use oxide_core::postman::{PostmanError, import_collection, import_environment};
     match import_collection(&text) {
-        Ok(c) => Ok(Imported::Collection(c)),
+        Ok(c) => Ok(Imported::Collection(Box::new(c))),
         Err(PostmanError::NotACollection) => import_environment(&text)
             .map(Imported::Environment)
             .map_err(|_| {
@@ -882,7 +1037,11 @@ impl ImportForm {
                             Ok(imported) => {
                                 close(window, cx);
                                 this.workspace
-                                    .update(cx, |ws, cx| apply_import(ws, imported, window, cx))
+                                    .update(cx, |ws, cx| {
+                                        let (summary, lines) =
+                                            apply_import(ws, imported, window, cx);
+                                        show_import_result(ws, vec![summary], lines, window, cx);
+                                    })
                                     .ok();
                             }
                             Err(e) => {
@@ -918,30 +1077,26 @@ fn short_url(url: &str) -> String {
     path.split('?').next().unwrap_or(path).to_string()
 }
 
+/// Adds an import to the workspace; returns a summary line and report lines.
 fn apply_import(
     ws: &mut Workspace,
     imported: Imported,
     window: &mut Window,
     cx: &mut Context<Workspace>,
-) {
+) -> (String, Vec<String>) {
     match imported {
         Imported::Collection(imp) => {
             let name = imp.collection.name.clone();
             let count = imp.collection.request_count();
             ws.add_collection(imp.collection, window, cx);
-            let summary =
-                format!("Imported \"{name}\" with {count} request(s). Scripts were not run.");
-            if imp.notes.is_empty() {
-                ws.toast(summary, window, cx);
-            } else {
-                report(
-                    window,
-                    cx,
-                    "Import report",
-                    summary,
-                    report_lines(&imp.notes),
-                );
-            }
+            let lines = report_lines(&imp.notes)
+                .into_iter()
+                .map(|l| format!("{name} · {l}"))
+                .collect();
+            (
+                format!("Collection \"{name}\" with {count} request(s)"),
+                lines,
+            )
         }
         Imported::Environment(env) => {
             let name = env.name.clone();
@@ -950,13 +1105,98 @@ fn apply_import(
             let mut envs = ws.environments.clone();
             envs.push(env);
             ws.apply_environments(envs, Vec::new(), window, cx);
-            ws.toast(
-                format!("Imported environment \"{name}\" with {n} variable(s), {secrets} secret."),
-                window,
-                cx,
-            );
+            (
+                format!("Environment \"{name}\" with {n} variable(s), {secrets} secret"),
+                Vec::new(),
+            )
         }
     }
+}
+
+/// Shows what an import did: a toast when there is nothing to report.
+fn show_import_result(
+    ws: &mut Workspace,
+    summaries: Vec<String>,
+    lines: Vec<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let summary = match summaries.len() {
+        0 => "Nothing was imported.".to_string(),
+        1 => format!("Imported {}. Scripts were not run.", summaries[0]),
+        n => format!(
+            "Imported {n} files: {}. Scripts were not run.",
+            summaries.join("; ")
+        ),
+    };
+    if lines.is_empty() && !summaries.is_empty() {
+        ws.toast(summary, window, cx);
+    } else {
+        report(window, cx, "Import report", summary, lines);
+    }
+}
+
+/// Imports files dropped on the window (or picked): every file that is a
+/// Postman collection or environment; the rest are listed.
+pub fn import_paths(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Workspace>) {
+    if paths.is_empty() {
+        return;
+    }
+    let task = cx.background_spawn(async move {
+        let mut out = Vec::new();
+        for path in paths {
+            if path.is_dir() {
+                // A dropped folder: its .json files, not recursive.
+                let mut inner: Vec<PathBuf> = std::fs::read_dir(&path)
+                    .map(|rd| {
+                        rd.filter_map(|e| e.ok().map(|e| e.path()))
+                            .filter(|p| {
+                                p.is_file()
+                                    && p.extension()
+                                        .is_some_and(|x| x.eq_ignore_ascii_case("json"))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                inner.sort();
+                if inner.is_empty() {
+                    out.push((path, Err("folder without .json files".to_string())));
+                }
+                for p in inner {
+                    let r = import_file(p.clone());
+                    out.push((p, r));
+                }
+            } else {
+                let r = import_file(path.clone());
+                out.push((path, r));
+            }
+        }
+        out
+    });
+    cx.spawn_in(window, async move |this, cx| {
+        let results = task.await;
+        this.update_in(cx, |ws, window, cx| {
+            let mut summaries = Vec::new();
+            let mut lines = Vec::new();
+            for (path, result) in results {
+                let file = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string());
+                match result {
+                    Ok(imported) => {
+                        let (summary, notes) = apply_import(ws, imported, window, cx);
+                        summaries.push(summary);
+                        lines.extend(notes);
+                    }
+                    Err(e) => lines.push(format!("{file}: not imported ({e})")),
+                }
+            }
+            show_import_result(ws, summaries, lines, window, cx);
+        })
+        .ok();
+    })
+    .detach();
 }
 
 /// The full import report, in a dialog the user dismisses.
@@ -1031,7 +1271,8 @@ impl Render for ImportForm {
                     )
                     .child(div().text_xs().text_color(theme.muted_foreground).child(
                         "Postman Collection v2.0/v2.1 or Postman environment (JSON). Scripts are never run; \
-                         everything that is not imported is listed afterwards.",
+                         everything that is not imported is listed afterwards. Tip: you can also drop \
+                         one or more files (or a folder) anywhere on the window.",
                     ))
                     .into_any_element(),
                 ImportKind::Curl => v_flex()
@@ -1100,11 +1341,19 @@ struct ExportForm {
     /// What is exported, for messages ("collection \"Shop\"").
     what: String,
     export: Export,
+    /// Rebuilds the export with or without saved examples (collections and folders).
+    examples: Option<ExamplesOption>,
     path: Entity<InputState>,
     error: Option<SharedString>,
     /// The file exists and the user has been told; the next click replaces it.
     replace: Option<PathBuf>,
     busy: bool,
+}
+
+struct ExamplesOption {
+    count: usize,
+    include: bool,
+    rebuild: Rc<dyn Fn(bool) -> Export>,
 }
 
 impl ExportForm {
@@ -1227,6 +1476,23 @@ impl Render for ExportForm {
                             .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
                     ),
             )
+            .when_some(
+                self.examples.as_ref().map(|o| (o.count, o.include)),
+                |el, (count, include)| {
+                    el.child(
+                        Checkbox::new("export-examples")
+                            .label(format!("Include saved example responses ({count})"))
+                            .checked(include)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                if let Some(o) = &mut this.examples {
+                                    o.include = *checked;
+                                    this.export = (o.rebuild)(*checked);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
             .child(div().text_xs().text_color(theme.muted_foreground).child(
                 "Credentials (secret variables, auth values, sensitive headers and query \
                  parameters) are left empty; {{variable}} references are kept. Everything \
@@ -1266,12 +1532,14 @@ fn export_file_name(name: &str, suffix: &str) -> String {
     format!("{stem}.{suffix}")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_export(
     workspace: WeakEntity<Workspace>,
     title: &'static str,
     what: String,
     file_name: String,
     export: Export,
+    examples: Option<ExamplesOption>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -1286,6 +1554,7 @@ fn open_export(
         workspace,
         what,
         export,
+        examples,
         path: cx.new(|cx| InputState::new(window, cx).default_value(default.display().to_string())),
         error: None,
         replace: None,
@@ -1296,27 +1565,176 @@ fn open_export(
     });
 }
 
+/// Exports a collection (`folder` empty) or one of its folders.
 pub fn export_collection(
     ws: &mut Workspace,
     cid: &str,
+    folder: &[usize],
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(c) = ws.collections.iter().find(|c| c.id == cid) else {
+    use oxide_core::postman::ExportOptions;
+    let Some(c) = ws.collections.iter().find(|c| c.id == cid).cloned() else {
         return;
     };
-    let export = oxide_core::postman::export_collection(c);
-    let file = export_file_name(&c.name, "postman_collection.json");
-    let what = format!("collection \"{}\"", c.name);
+    let (name, title) = if folder.is_empty() {
+        (c.name.clone(), "Export collection")
+    } else {
+        match c.item(folder) {
+            Some(Item::Folder(f)) => (f.name.clone(), "Export folder"),
+            _ => return,
+        }
+    };
+    fn example_count(items: &[Item]) -> usize {
+        items
+            .iter()
+            .map(|i| match i {
+                Item::Request(r) => r.examples.len(),
+                Item::Folder(f) => example_count(&f.items),
+            })
+            .sum()
+    }
+    let Some(count) = c.children(folder).map(|items| example_count(items)) else {
+        return;
+    };
+    let path = folder.to_vec();
+    let collection = Rc::new(c);
+    let rebuild: Rc<dyn Fn(bool) -> Export> = Rc::new(move |include_examples| {
+        let options = ExportOptions { include_examples };
+        if path.is_empty() {
+            oxide_core::postman::export_collection_with(&collection, options)
+        } else {
+            oxide_core::postman::export_folder(&collection, &path, options).unwrap_or_else(|| {
+                oxide_core::postman::export_collection_with(&collection, options)
+            })
+        }
+    });
+    let export = rebuild(true);
+    let file = export_file_name(&name, "postman_collection.json");
+    let what = if folder.is_empty() {
+        format!("collection \"{name}\"")
+    } else {
+        format!("folder \"{name}\" (as a collection)")
+    };
+    let examples = (count > 0).then(|| ExamplesOption {
+        count,
+        include: true,
+        rebuild,
+    });
     open_export(
         cx.entity().downgrade(),
-        "Export collection",
+        title,
         what,
         file,
         export,
+        examples,
         window,
         cx,
     );
+}
+
+/// A path in `dir` for `name` that does not exist yet.
+fn free_path(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = name.split_once('.').unwrap_or((name, "json"));
+    (2..)
+        .map(|n| dir.join(format!("{stem}-{n}.{ext}")))
+        .find(|p| !p.exists())
+        .unwrap_or(first)
+}
+
+/// Every collection and environment, one Postman file each, into a folder
+/// the user picks. Existing files are never replaced.
+pub fn export_all(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    if ws.collections.is_empty() && ws.environments.is_empty() {
+        ws.toast("There is nothing to export yet.", window, cx);
+        return;
+    }
+    let mut files: Vec<(String, Export)> = ws
+        .collections
+        .iter()
+        .map(|c| {
+            (
+                export_file_name(&c.name, "postman_collection.json"),
+                oxide_core::postman::export_collection(c),
+            )
+        })
+        .collect();
+    files.extend(ws.environments.iter().map(|e| {
+        (
+            export_file_name(&e.name, "postman_environment.json"),
+            oxide_core::postman::export_environment(e),
+        )
+    }));
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("Export here".into()),
+    });
+    cx.spawn_in(window, async move |this, cx| {
+        let dir = match rx.await {
+            Ok(Ok(Some(paths))) => paths.into_iter().next(),
+            Ok(Err(e)) => {
+                this.update_in(cx, |ws, window, cx| {
+                    ws.notify_lines(
+                        "The folder picker is not available",
+                        &[e.to_string()],
+                        window,
+                        cx,
+                    )
+                })
+                .ok();
+                None
+            }
+            _ => None,
+        };
+        let Some(dir) = dir else { return };
+        let target = dir.clone();
+        let written = cx
+            .background_spawn(async move {
+                let mut lines = Vec::new();
+                let mut count = 0;
+                for (name, export) in files {
+                    let path = free_path(&target, &name);
+                    match std::fs::write(&path, &export.json) {
+                        Ok(()) => {
+                            count += 1;
+                            let file = path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_string();
+                            lines.extend(
+                                report_lines(&export.notes)
+                                    .into_iter()
+                                    .map(|l| format!("{file} · {l}")),
+                            );
+                        }
+                        Err(e) => lines.push(format!("{}: {e}", path.display())),
+                    }
+                }
+                (count, lines)
+            })
+            .await;
+        this.update_in(cx, |ws, window, cx| {
+            let (count, lines) = written;
+            let summary = format!(
+                "Exported {count} file(s) to {} in Postman format. Credentials are never exported.",
+                dir.display()
+            );
+            if lines.is_empty() {
+                ws.toast(summary, window, cx);
+            } else {
+                report(window, cx, "Export report", summary, lines);
+            }
+        })
+        .ok();
+    })
+    .detach();
 }
 
 #[cfg(test)]
@@ -1331,6 +1749,13 @@ mod tests {
             "Shop-API-local.json"
         );
         assert_eq!(export_file_name("  ", "json"), "export.json");
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(free_path(dir.path(), "a.json"), dir.path().join("a.json"));
+        std::fs::write(dir.path().join("a.postman_collection.json"), "").unwrap();
+        assert_eq!(
+            free_path(dir.path(), "a.postman_collection.json"),
+            dir.path().join("a-2.postman_collection.json")
+        );
         assert_eq!(
             export_file_name("Bestellungen Ü", "json"),
             "Bestellungen-Ü.json"

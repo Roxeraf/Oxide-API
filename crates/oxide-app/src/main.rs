@@ -6,6 +6,7 @@
 // gpui's derive macros refer to `gpui::...`; route them through the Kit.
 extern crate gpui_kit as gpui;
 
+mod auth_editor;
 mod dialogs;
 mod json_tree_view;
 mod large_text;
@@ -40,6 +41,8 @@ actions!(
 pub struct Services {
     pub runtime: tokio::runtime::Handle,
     pub engine: Arc<oxide_http::HttpEngine>,
+    /// OAuth 2.0 access tokens (memory only), shared by all tabs.
+    pub tokens: Arc<oxide_http::TokenCache>,
     /// Where collections, environments and history live (`OXIDE_DATA_DIR` overrides).
     pub data_dir: Option<std::path::PathBuf>,
 }
@@ -61,6 +64,7 @@ fn main() {
         engine: Arc::new(oxide_http::HttpEngine::new(
             oxide_http::EngineConfig::default(),
         )),
+        tokens: Arc::new(oxide_http::TokenCache::new()),
         data_dir: oxide_storage::default_data_dir(),
     };
 

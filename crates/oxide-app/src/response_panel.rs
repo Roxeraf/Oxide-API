@@ -15,6 +15,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use oxide_core::collection::Example;
 use oxide_core::format::{self, BodyKind};
 use oxide_http::{HttpError, HttpResponse, Phase};
 
@@ -151,6 +152,8 @@ enum ResponseTab {
 }
 
 struct Done {
+    /// Set when this shows a saved example, not a live response.
+    example: Option<SharedString>,
     resp: HttpResponse,
     body: PreparedBody,
     show_pretty: bool,
@@ -179,13 +182,96 @@ enum State {
     Failed { error: HttpError, target: Target },
 }
 
+/// The user wants the shown response kept as a saved example.
+pub struct SaveAsExample(pub Example);
+
 pub struct ResponsePanel {
     state: State,
     editor: Entity<EditorState>,
     notice: Option<SharedString>,
 }
 
+impl EventEmitter<SaveAsExample> for ResponsePanel {}
+
 impl ResponsePanel {
+    /// Shows a saved example as if it were a response (nothing is sent).
+    pub fn show_example(&mut self, e: &Example, window: &mut Window, cx: &mut Context<Self>) {
+        let mut resp = HttpResponse {
+            status: e.status,
+            reason: None,
+            version: String::new(),
+            headers: e
+                .headers
+                .iter()
+                .map(|h| (h.name.clone(), h.value.clone()))
+                .collect(),
+            body: e.body.clone().into_bytes(),
+            body_truncated: false,
+            final_url: url::Url::parse("http://example.invalid/").expect("valid URL"),
+            redirects: Vec::new(),
+            timing: Default::default(),
+            remote_addr: None,
+            tls_version: None,
+        };
+        let body = PreparedBody::prepare(&mut resp);
+        let label = if e.status_text.is_empty() {
+            e.name.clone()
+        } else {
+            format!("{} · {}", e.status_text, e.name)
+        };
+        let mut done = Done {
+            example: Some(label.into()),
+            resp,
+            show_pretty: body.pretty.is_some(),
+            body,
+            tab: ResponseTab::Body,
+            large_view: None,
+            show_tree: false,
+            tree: TreeState::NotBuilt,
+        };
+        self.load_body(&mut done, window, cx);
+        self.state = State::Done(Box::new(done));
+        self.notice = None;
+        cx.notify();
+    }
+
+    /// Drops a shown example (a different request was loaded).
+    pub fn clear_example(&mut self, cx: &mut Context<Self>) {
+        if matches!(&self.state, State::Done(d) if d.example.is_some()) {
+            self.state = State::Empty;
+            cx.notify();
+        }
+    }
+
+    /// The live response as an example: credentials-bearing headers dropped.
+    fn as_example(&self) -> Option<Example> {
+        let State::Done(d) = &self.state else {
+            return None;
+        };
+        if d.example.is_some() {
+            return None;
+        }
+        let r = &d.resp;
+        let status_text = r.reason.unwrap_or("").to_string();
+        Some(Example {
+            name: if status_text.is_empty() {
+                format!("{}", r.status)
+            } else {
+                format!("{} {status_text}", r.status)
+            },
+            status: r.status,
+            status_text,
+            headers: r
+                .headers
+                .iter()
+                .filter(|(n, _)| !oxide_core::resolve::is_sensitive_header_name(n))
+                .map(|(n, v)| oxide_core::KeyValue::new(n.clone(), v.clone()))
+                .collect(),
+            body: d.body.raw.as_deref().unwrap_or("").to_string(),
+            request: None,
+        })
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| {
             let mut e = EditorState::new(window, cx)
@@ -234,6 +320,7 @@ impl ResponsePanel {
             Ok((resp, body)) => {
                 let show_pretty = body.pretty.is_some();
                 let mut done = Done {
+                    example: None,
                     resp,
                     body,
                     show_pretty,
@@ -417,6 +504,42 @@ impl ResponsePanel {
                         .child(format!("during {}", error.phase.label())),
                 )
                 .into_any_element(),
+            State::Done(d) if d.example.is_some() => {
+                let r = &d.resp;
+                row.child(
+                    div()
+                        .px_1p5()
+                        .rounded_sm()
+                        .text_xs()
+                        .bg(theme.secondary)
+                        .child("Saved example"),
+                )
+                .child(
+                    div()
+                        .text_color(style::status_color(r.status, cx))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if r.status == 0 {
+                            "—".to_string()
+                        } else {
+                            r.status.to_string()
+                        }),
+                )
+                .child(
+                    div()
+                        .text_color(muted)
+                        .child(d.example.clone().unwrap_or_default()),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("copy-body")
+                        .ghost()
+                        .xsmall()
+                        .label("Copy")
+                        .disabled(d.body.raw.is_none())
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_body(cx))),
+                )
+                .into_any_element()
+            }
             State::Done(d) => {
                 let r = &d.resp;
                 let mut size = format::human_size(d.body.size as u64);
@@ -461,6 +584,18 @@ impl ResponsePanel {
                         .label("Save…")
                         .on_click(cx.listener(|this, _, window, cx| this.save_body(window, cx))),
                 )
+                .child(
+                    Button::new("save-example")
+                        .ghost()
+                        .xsmall()
+                        .label("Save as example")
+                        .tooltip("Keep this response as a saved example of the request (documentation, exported to Postman)")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(e) = this.as_example() {
+                                cx.emit(SaveAsExample(e));
+                            }
+                        })),
+                )
                 .into_any_element()
             }
         }
@@ -471,6 +606,7 @@ impl ResponsePanel {
             unreachable!()
         };
         let tab_ix = d.tab as usize;
+        let is_example = d.example.is_some();
         let header_count = d.resp.headers.len();
         let has_pretty = d.body.pretty.is_some();
         let show_pretty = d.show_pretty;
@@ -492,7 +628,7 @@ impl ResponsePanel {
                     .selected_index(tab_ix)
                     .child(Tab::new().label("Body"))
                     .child(Tab::new().label(format!("Headers {header_count}")))
-                    .child(Tab::new().label("Timing"))
+                    .when(!is_example, |bar| bar.child(Tab::new().label("Timing")))
                     .on_click(cx.listener(|this, ix: &usize, _, cx| {
                         if let State::Done(d) = &mut this.state {
                             d.tab = match ix {
@@ -742,13 +878,21 @@ fn render_failure(error: &HttpError, target: Target, cx: &App) -> AnyElement {
         Phase::Send => Phase::Response,
         p => p,
     };
-    let failed_ix = PIPELINE.iter().position(|p| *p == failed_at).unwrap_or(0);
+    // Token and file failures happen before the request's own network phases.
+    let pipeline: Vec<Phase> = if matches!(error.phase, Phase::Auth | Phase::Prepare) {
+        let mut p = vec![Phase::UrlValidation, error.phase];
+        p.extend_from_slice(&PIPELINE[1..]);
+        p
+    } else {
+        PIPELINE.to_vec()
+    };
+    let failed_ix = pipeline.iter().position(|p| *p == failed_at).unwrap_or(0);
     let cancelled = matches!(error.kind, oxide_http::FailureKind::Cancelled);
     // Through a proxy the target host is resolved by the proxy, so nothing
     // about DNS for the target is known here.
     let proxied = matches!(error.kind, oxide_http::FailureKind::Proxy);
 
-    let steps = PIPELINE.iter().enumerate().map(|(ix, phase)| {
+    let steps = pipeline.iter().enumerate().map(|(ix, phase)| {
         let (value, ok): (String, Option<bool>) = if cancelled {
             ("—".into(), None)
         } else if *phase == Phase::Dns && proxied {

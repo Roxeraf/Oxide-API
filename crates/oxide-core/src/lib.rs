@@ -13,6 +13,12 @@ pub mod secrets;
 pub mod text_index;
 pub mod vars;
 
-pub use model::{ApiKeyLocation, Auth, Body, KeyValue, Method, RequestSettings, RequestSpec};
-pub use resolve::{ResolveError, ResolvedBody, ResolvedHeader, ResolvedRequest, resolve};
+pub use model::{
+    ApiKeyLocation, Auth, Body, ClientAuthentication, FormField, KeyValue, Method, OAuth2,
+    OAuth2Grant, RequestSettings, RequestSpec, TokenPlacement,
+};
+pub use resolve::{
+    ResolveError, ResolvedBody, ResolvedHeader, ResolvedOAuth2, ResolvedPart, ResolvedRequest,
+    resolve, resolve_oauth2, resolve_with_token,
+};
 pub use vars::{UnresolvedVariables, Variables};

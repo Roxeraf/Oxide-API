@@ -1,16 +1,22 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use oxide_core::collection::{Collection, EnvVar, Environment, Folder, Item, SavedRequest, new_id};
-use oxide_core::model::{Auth, Body, KeyValue, Method, RequestSpec};
+use oxide_core::collection::{
+    Collection, EnvVar, Environment, Example, Folder, Item, SavedRequest,
+};
+use oxide_core::model::{
+    Auth, Body, FormField, KeyValue, Method, OAuth2, OAuth2Grant, RequestSpec,
+};
 use oxide_storage::{FileStore, MemoryStore, SecretStore, UnavailableStore};
 
 fn request(name: &str, spec: RequestSpec) -> Item {
-    Item::Request(SavedRequest {
-        id: new_id(),
-        name: name.into(),
-        spec,
-    })
+    Item::Request(SavedRequest::new(name, spec))
+}
+
+fn folder(name: &str, items: Vec<Item>) -> Item {
+    let mut f = Folder::new(name);
+    f.items = items;
+    Item::Folder(f)
 }
 
 fn sample() -> Collection {
@@ -29,13 +35,13 @@ fn sample() -> Collection {
         EnvVar::secret("partner_key", "collection-secret"),
     ];
     c.items = vec![
-        Item::Folder(Folder {
-            name: "Orders".into(),
-            items: vec![
+        folder(
+            "Orders",
+            vec![
                 request("List orders", list),
                 request("Create order", create),
             ],
-        }),
+        ),
         request(
             "Health",
             RequestSpec::new(Method::Get, "https://shop.test/health"),
@@ -297,4 +303,134 @@ fn postman_import_survives_save_and_load() {
     );
     let (loaded, _) = FileStore::new(dir.path(), secrets).load_collections();
     assert_eq!(loaded, vec![import.collection]);
+}
+
+#[test]
+fn auth_inheritance_docs_examples_and_files_round_trip() {
+    let mut c = Collection::new("ERP");
+    c.description = "# ERP\nInterface documentation.".into();
+    c.auth = Auth::OAuth2(OAuth2 {
+        grant: OAuth2Grant::Password,
+        token_url: "{{baseUrl}}/auth/login/".into(),
+        client_id: "interface.app".into(),
+        username: "{{username}}".into(),
+        password: "collection-oauth-password".into(),
+        ..OAuth2::default()
+    });
+    let mut login = RequestSpec::new(Method::Post, "{{baseUrl}}/auth/login/");
+    login.description = "Returns a token.".into();
+    login.body = Body::FormUrlEncoded(vec![
+        KeyValue::new("username", "{{username}}"),
+        KeyValue::new("password", "form-body-password"),
+    ]);
+    let mut get = RequestSpec::new(Method::Get, "{{baseUrl}}/items/:item");
+    get.auth = Auth::Inherit;
+    let mut upload = RequestSpec::new(Method::Post, "{{baseUrl}}/items/:item/image");
+    upload.auth = Auth::Inherit;
+    upload.body = Body::Multipart(vec![
+        FormField::text("note", "x"),
+        FormField::file("image", "/home/me/a.jpg"),
+    ]);
+    let mut get_saved = SavedRequest::new("Get item", get);
+    get_saved.examples = vec![Example {
+        name: "Found".into(),
+        status: 200,
+        status_text: "OK".into(),
+        headers: vec![KeyValue::new("Content-Type", "application/json")],
+        body: "{\n  \"item\": 1\n}".into(),
+        request: Some(RequestSpec::new(Method::Get, "{{baseUrl}}/items/1")),
+    }];
+    let mut items = Folder::new("Items");
+    items.description = "Item master data".into();
+    items.auth = Auth::Bearer {
+        token: "folder-literal-token".into(),
+    };
+    items.items = vec![Item::Request(get_saved), request("Upload", upload)];
+    let mut inherit_folder = Folder::new("Inherits");
+    inherit_folder.items = vec![request("Login", login)];
+    c.items = vec![Item::Folder(items), Item::Folder(inherit_folder)];
+
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemoryStore::default());
+    let store = FileStore::new(dir.path(), secrets.clone());
+    assert!(store.save_collection(&c).unwrap().is_empty());
+    let text = all_text(&store.collections_dir());
+    for secret in [
+        "collection-oauth-password",
+        "form-body-password",
+        "folder-literal-token",
+    ] {
+        assert!(!text.contains(secret), "{secret} written to a file");
+    }
+    assert_eq!(
+        files_under(&store.collections_dir()),
+        [
+            "erp/collection.toml",
+            "erp/inherits/folder.toml",
+            "erp/inherits/login.request.toml",
+            "erp/items/folder.toml",
+            "erp/items/get-item.examples.toml",
+            "erp/items/get-item.request.toml",
+            "erp/items/upload.request.toml",
+        ]
+    );
+    let (loaded, notes) = FileStore::new(dir.path(), secrets.clone()).load_collections();
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(loaded, vec![c.clone()]);
+
+    // Removing the folder forgets its credential-store entry.
+    let before = secrets_count(&secrets, &c);
+    c.items.remove(0);
+    store.save_collection(&c).unwrap();
+    assert!(secrets_count(&secrets, &c) < before);
+    assert!(!dir.path().join("collections/erp/items").exists());
+    store.delete_collection(&c).unwrap();
+    assert_eq!(secrets_count(&secrets, &c), 0);
+}
+
+/// Entries left in the store that belong to `c` (by probing the values the test stored).
+fn secrets_count(store: &MemoryStore, _c: &Collection) -> usize {
+    [
+        "collection-oauth-password",
+        "form-body-password",
+        "folder-literal-token",
+    ]
+    .iter()
+    .filter(|v| store.contains_value(v))
+    .count()
+}
+
+#[test]
+fn files_from_before_folder_auth_still_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = dir.path().join("collections/old");
+    std::fs::create_dir_all(c.join("orders")).unwrap();
+    std::fs::write(
+        c.join("collection.toml"),
+        "format = 1\nid = \"c1\"\nname = \"Old\"\n",
+    )
+    .unwrap();
+    std::fs::write(c.join("orders/folder.toml"), "name = \"Orders\"\n").unwrap();
+    std::fs::write(
+        c.join("orders/list.request.toml"),
+        "id = \"r1\"\nname = \"List\"\nmethod = \"GET\"\nurl = \"https://a.test\"\n\n[body]\ntype = \"multipart\"\ncontent = [{ name = \"a\", value = \"1\" }]\n",
+    )
+    .unwrap();
+    let store = FileStore::new(dir.path(), Arc::new(MemoryStore::default()));
+    let (loaded, notes) = store.load_collections();
+    assert!(notes.is_empty(), "{notes:?}");
+    let Item::Folder(f) = &loaded[0].items[0] else {
+        panic!()
+    };
+    assert_eq!(f.auth, Auth::Inherit);
+    assert!(!f.id.is_empty());
+    let Item::Request(r) = &f.items[0] else {
+        panic!()
+    };
+    assert_eq!(r.spec.auth, Auth::None);
+    assert_eq!(
+        r.spec.body,
+        Body::Multipart(vec![FormField::text("a", "1")])
+    );
+    assert_eq!(loaded[0].auth, Auth::None);
 }

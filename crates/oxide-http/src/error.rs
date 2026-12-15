@@ -16,6 +16,10 @@ use crate::probe::{DnsError, Observed};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Phase {
     UrlValidation,
+    /// Reading files for the request body.
+    Prepare,
+    /// Getting an OAuth 2.0 access token (the token request itself failed or was rejected).
+    Auth,
     Dns,
     /// TCP connect (and TLS handshake when the error does not tell them apart).
     Connect,
@@ -32,6 +36,8 @@ impl Phase {
     pub fn label(self) -> &'static str {
         match self {
             Phase::UrlValidation => "URL validation",
+            Phase::Prepare => "Request body files",
+            Phase::Auth => "OAuth 2.0 token",
             Phase::Dns => "DNS resolution",
             Phase::Connect => "TCP connection",
             Phase::Tls => "TLS handshake",
@@ -51,7 +57,9 @@ pub enum FailureKind {
     ConnectionReset,
     TlsCertificateExpired,
     TlsCertificateNotYetValid,
-    TlsHostnameMismatch { presented: Vec<String> },
+    TlsHostnameMismatch {
+        presented: Vec<String>,
+    },
     TlsUnknownIssuer,
     TlsCertificateRevoked,
     TlsNotTlsServer,
@@ -62,6 +70,10 @@ pub enum FailureKind {
     Protocol,
     TooManyRedirects,
     InvalidRedirect,
+    /// A file for the request body could not be read.
+    FileUnreadable,
+    /// The token endpoint answered but did not issue a token.
+    TokenRejected,
     Cancelled,
     Other,
 }
@@ -107,12 +119,12 @@ impl HttpError {
         }
     }
 
-    fn explain(mut self, text: impl Into<String>) -> Self {
+    pub(crate) fn explain(mut self, text: impl Into<String>) -> Self {
         self.explanation = text.into();
         self
     }
 
-    fn hint(mut self, text: impl Into<String>) -> Self {
+    pub(crate) fn hint(mut self, text: impl Into<String>) -> Self {
         self.hints.push(text.into());
         self
     }
@@ -138,6 +150,9 @@ impl HttpError {
             ResolveError::UnsupportedScheme(_) => "Unsupported URL scheme",
             ResolveError::InvalidHeader { .. } => "Invalid header",
             ResolveError::MissingPathVariables(_) => "Path variables without a value",
+            ResolveError::OAuth2(_) => "OAuth 2.0 settings incomplete",
+            ResolveError::MissingToken => "No OAuth 2.0 token",
+            ResolveError::EmptyFilePath(_) => "No file chosen",
         };
         let mut err = Self::new(FailureKind::InvalidRequest, Phase::UrlValidation, title)
             .explain(format!("{e}. No network connection was attempted."));
@@ -168,7 +183,8 @@ impl HttpError {
                 .hint("The connection was established but the server did not respond in time.")
                 .hint("The server may be overloaded or the operation is slow; consider a longer timeout."),
             Phase::Body => e.hint("The server started responding but the body did not finish in time."),
-            Phase::UrlValidation => e,
+            Phase::UrlValidation | Phase::Prepare => e,
+            Phase::Auth => e.hint("The token endpoint did not answer in time."),
         };
         e
     }
