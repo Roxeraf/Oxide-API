@@ -24,7 +24,7 @@ responses, understand *why* a request failed) and aims to do it exceptionally we
 - Environments and collection variables (`{{base_url}}`); secrets only in the OS credential store, never in files
 - History (SQLite) with retention limits; secrets stripped before storing
 - Import Postman collections (v2.0/v2.1) and environments with a report of what was not imported
-  (scripts are never imported or run); cURL import and copy as cURL
+  (scripts are never imported or run); export to Postman format without credentials; cURL import and copy as cURL
 
 ## Run
 

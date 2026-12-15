@@ -1,13 +1,17 @@
-//! Postman Collection v2.1 and Postman environment import.
+//! Postman Collection v2.1 and Postman environment import and export.
 //!
 //! Every Postman feature that is not carried over is listed in the import
 //! report with the item it belongs to. Scripts are never executed; their
-//! presence is reported.
+//! presence is reported. Exports never contain credentials: literal secrets
+//! are left empty and listed in the export report.
 
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 use crate::collection::{Collection, EnvVar, Environment, Folder, Item, SavedRequest, new_id};
-use crate::model::{ApiKeyLocation, Auth, Body, KeyValue, Method, RequestSpec};
+use crate::model::{ApiKeyLocation, Auth, Body, KeyValue, Method, RequestSettings, RequestSpec};
+use crate::secrets::take_secrets;
+
+const SCHEMA_V21: &str = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportNote {
@@ -81,6 +85,7 @@ pub fn import_collection(json: &str) -> Result<CollectionImport, PostmanError> {
     let mut ctx = Ctx { notes: Vec::new() };
     let root_path: Vec<String> = Vec::new();
     note_common(&root, &root_path, &mut ctx);
+    note_behavior(&root, &root_path, &mut ctx);
     let root_auth = root
         .get("auth")
         .map(|a| convert_auth(a, &root_path, &mut ctx));
@@ -142,11 +147,52 @@ fn note_common(node: &Value, path: &[String], ctx: &mut Ctx) {
             }
         }
     }
+}
+
+/// Collection- and folder-level `protocolProfileBehavior` has no equivalent.
+fn note_behavior(node: &Value, path: &[String], ctx: &mut Ctx) {
     if node
         .get("protocolProfileBehavior")
         .is_some_and(|p| p.as_object().is_some_and(|o| !o.is_empty()))
     {
         ctx.note(path, "protocolProfileBehavior settings not imported");
+    }
+}
+
+/// Request-level `protocolProfileBehavior`: TLS verification and redirect
+/// settings map to request settings; anything else is reported.
+fn apply_behavior(node: &Value, settings: &mut RequestSettings, path: &[String], ctx: &mut Ctx) {
+    let Some(b) = node
+        .get("protocolProfileBehavior")
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    let mut ignored = Vec::new();
+    for (key, value) in b {
+        match (key.as_str(), value) {
+            ("strictSSL", Value::Bool(v)) => settings.verify_tls = *v,
+            ("followRedirects", Value::Bool(v)) => settings.follow_redirects = *v,
+            ("maxRedirects", v) if v.as_u64().is_some() => {
+                settings.max_redirects = v.as_u64().unwrap_or(10).min(u32::MAX as u64) as u32
+            }
+            _ => ignored.push(key.clone()),
+        }
+    }
+    if !settings.verify_tls {
+        ctx.note(
+            path,
+            "TLS certificate verification is turned off for this request (strictSSL: false)",
+        );
+    }
+    if !ignored.is_empty() {
+        ctx.note(
+            path,
+            format!(
+                "protocolProfileBehavior settings not imported: {}",
+                ignored.join(", ")
+            ),
+        );
     }
 }
 
@@ -167,6 +213,7 @@ fn convert_items(
         path.push(name.clone());
         note_common(item, &path, ctx);
         if let Some(children) = item.get("item").and_then(Value::as_array) {
+            note_behavior(item, &path, ctx);
             let own_auth = item.get("auth").map(|a| convert_auth(a, &path, ctx));
             let auth = own_auth.as_ref().or(inherited_auth);
             out.push(Item::Folder(Folder {
@@ -174,7 +221,8 @@ fn convert_items(
                 items: convert_items(children, &path, auth, ctx),
             }));
         } else if let Some(request) = item.get("request") {
-            let spec = convert_request(request, &path, inherited_auth, ctx);
+            let mut spec = convert_request(request, &path, inherited_auth, ctx);
+            apply_behavior(item, &mut spec.settings, &path, ctx);
             if let Some(n) = item
                 .get("response")
                 .and_then(Value::as_array)
@@ -284,28 +332,24 @@ fn convert_url(url: Option<&Value>, path: &[String], ctx: &mut Ctx) -> (String, 
                 );
             }
             // Keep the query in the URL text when there is a raw URL: it is
-            // exactly what the user saw. Disabled params are reported.
-            let disabled_params: Vec<String> = obj
+            // exactly what the user saw. Disabled params (not in the raw URL)
+            // become disabled query entries.
+            let disabled_params: Vec<KeyValue> = obj
                 .get("query")
                 .and_then(Value::as_array)
                 .map(|q| {
                     q.iter()
                         .filter(|p| disabled(p))
-                        .filter_map(|p| p.get("key").map(s))
+                        .map(|p| KeyValue {
+                            name: p.get("key").map(s).unwrap_or_default(),
+                            value: p.get("value").map(s).unwrap_or_default(),
+                            enabled: false,
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
-            if !disabled_params.is_empty() {
-                ctx.note(
-                    path,
-                    format!(
-                        "disabled query parameter(s) dropped: {}",
-                        disabled_params.join(", ")
-                    ),
-                );
-            }
             if !raw.is_empty() {
-                return (raw, Vec::new());
+                return (raw, disabled_params);
             }
             // Reassemble from parts.
             let protocol = obj.get("protocol").map(s).unwrap_or_else(|| "https".into());
@@ -328,12 +372,10 @@ fn convert_url(url: Option<&Value>, path: &[String], ctx: &mut Ctx) -> (String, 
                 .and_then(Value::as_array)
                 .map(|q| {
                     q.iter()
-                        .filter(|p| !disabled(p))
-                        .map(|p| {
-                            KeyValue::new(
-                                p.get("key").map(s).unwrap_or_default(),
-                                p.get("value").map(s).unwrap_or_default(),
-                            )
+                        .map(|p| KeyValue {
+                            name: p.get("key").map(s).unwrap_or_default(),
+                            value: p.get("value").map(s).unwrap_or_default(),
+                            enabled: !disabled(p),
                         })
                         .collect()
                 })
@@ -500,6 +542,257 @@ pub fn import_environment(json: &str) -> Result<Environment, PostmanError> {
     Ok(env)
 }
 
+// ---------------------------------------------------------------- export
+
+#[derive(Debug, Clone)]
+pub struct Export {
+    /// Pretty-printed JSON.
+    pub json: String,
+    /// What was left out or changed, by item.
+    pub notes: Vec<ImportNote>,
+}
+
+/// Exports a collection as Postman Collection v2.1 JSON.
+///
+/// Literal secrets (auth values, sensitive headers and query parameters, secret
+/// collection variables) are exported empty and reported; `{{variable}}`
+/// references are kept.
+pub fn export_collection(collection: &Collection) -> Export {
+    let mut ctx = Ctx { notes: Vec::new() };
+    let root_path: Vec<String> = Vec::new();
+    let items = export_items(&collection.items, &root_path, &mut ctx);
+    let mut root = Map::new();
+    root.insert(
+        "info".into(),
+        json!({"_postman_id": collection.id, "name": collection.name, "schema": SCHEMA_V21}),
+    );
+    root.insert("item".into(), Value::Array(items));
+    if !collection.variables.is_empty() {
+        let vars = export_vars(&collection.variables, &root_path, &mut ctx, false);
+        root.insert("variable".into(), Value::Array(vars));
+    }
+    Export {
+        json: to_pretty(&Value::Object(root)),
+        notes: ctx.notes,
+    }
+}
+
+/// Exports an environment in Postman's environment format.
+pub fn export_environment(env: &Environment) -> Export {
+    let mut ctx = Ctx { notes: Vec::new() };
+    let values = export_vars(&env.vars, std::slice::from_ref(&env.name), &mut ctx, true);
+    let root = json!({
+        "id": env.id,
+        "name": env.name,
+        "values": values,
+        "_postman_variable_scope": "environment",
+    });
+    Export {
+        json: to_pretty(&root),
+        notes: ctx.notes,
+    }
+}
+
+fn to_pretty(v: &Value) -> String {
+    let mut text = serde_json::to_string_pretty(v).unwrap_or_default();
+    text.push('\n');
+    text
+}
+
+fn export_vars(vars: &[EnvVar], path: &[String], ctx: &mut Ctx, env_format: bool) -> Vec<Value> {
+    let mut removed = Vec::new();
+    let out = vars
+        .iter()
+        .map(|v| {
+            let value = if v.secret && !v.value.is_empty() {
+                removed.push(v.name.clone());
+                String::new()
+            } else {
+                v.value.clone()
+            };
+            let ty = if v.secret { "secret" } else { "default" };
+            if env_format {
+                json!({"key": v.name, "value": value, "type": ty, "enabled": v.enabled})
+            } else {
+                let mut o = json!({"key": v.name, "value": value, "type": ty});
+                if !v.enabled {
+                    o["disabled"] = Value::Bool(true);
+                }
+                o
+            }
+        })
+        .collect();
+    if !removed.is_empty() {
+        ctx.note(
+            path,
+            format!("secret value(s) left empty: {}", removed.join(", ")),
+        );
+    }
+    out
+}
+
+fn export_items(items: &[Item], parent: &[String], ctx: &mut Ctx) -> Vec<Value> {
+    items
+        .iter()
+        .map(|item| {
+            let mut path = parent.to_vec();
+            path.push(item.name().to_string());
+            match item {
+                Item::Folder(f) => {
+                    json!({"name": f.name, "item": export_items(&f.items, &path, ctx)})
+                }
+                Item::Request(r) => export_request(r, &path, ctx),
+            }
+        })
+        .collect()
+}
+
+fn kv_entries(list: &[KeyValue], with_type: bool) -> Vec<Value> {
+    list.iter()
+        .map(|kv| {
+            let mut o = json!({"key": kv.name, "value": kv.value});
+            if with_type {
+                o["type"] = Value::String("text".into());
+            }
+            if !kv.enabled {
+                o["disabled"] = Value::Bool(true);
+            }
+            o
+        })
+        .collect()
+}
+
+fn export_request(r: &SavedRequest, path: &[String], ctx: &mut Ctx) -> Value {
+    let mut spec = r.spec.clone();
+    let removed: Vec<String> = take_secrets(&mut spec)
+        .into_iter()
+        .map(|(slot, _)| slot)
+        .collect();
+    if !removed.is_empty() {
+        ctx.note(
+            path,
+            format!("secret value(s) left empty: {}", removed.join(", ")),
+        );
+    }
+
+    // Enabled query parameters go into the raw URL (what Postman shows and
+    // sends); all of them, including disabled ones, into `query`.
+    let mut raw = spec.url.clone();
+    for kv in spec.query.iter().filter(|kv| kv.enabled) {
+        raw.push(if raw.contains('?') { '&' } else { '?' });
+        raw.push_str(&kv.name);
+        raw.push('=');
+        raw.push_str(&kv.value);
+    }
+    let mut url = json!({"raw": raw});
+    let mut query: Vec<KeyValue> = spec
+        .url
+        .split_once('?')
+        .map(|(_, q)| q.split('#').next().unwrap_or(""))
+        .unwrap_or("")
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            KeyValue::new(k, v)
+        })
+        .collect();
+    query.extend(spec.query.iter().cloned());
+    if !query.is_empty() {
+        url["query"] = Value::Array(kv_entries(&query, false));
+    }
+
+    let mut req = Map::new();
+    req.insert("method".into(), Value::String(spec.method.as_str().into()));
+    req.insert(
+        "header".into(),
+        Value::Array(kv_entries(&spec.headers, false)),
+    );
+    if let Some(auth) = export_auth(&spec.auth) {
+        req.insert("auth".into(), auth);
+    }
+    if let Some(body) = export_body(&spec.body) {
+        req.insert("body".into(), body);
+    }
+    req.insert("url".into(), url);
+
+    let mut item = Map::new();
+    item.insert("name".into(), Value::String(r.name.clone()));
+    let defaults = RequestSettings::default();
+    let s = &spec.settings;
+    let mut behavior = Map::new();
+    if !s.verify_tls {
+        behavior.insert("strictSSL".into(), Value::Bool(false));
+    }
+    if s.follow_redirects != defaults.follow_redirects {
+        behavior.insert("followRedirects".into(), Value::Bool(s.follow_redirects));
+    }
+    if s.max_redirects != defaults.max_redirects {
+        behavior.insert("maxRedirects".into(), json!(s.max_redirects));
+    }
+    if !behavior.is_empty() {
+        item.insert("protocolProfileBehavior".into(), Value::Object(behavior));
+    }
+    if s.timeout != defaults.timeout {
+        ctx.note(
+            path,
+            format!(
+                "timeout ({} ms) not exported: Postman has no per-request timeout",
+                s.timeout.as_millis()
+            ),
+        );
+    }
+    if s.max_body_bytes != defaults.max_body_bytes {
+        ctx.note(path, "response size limit not exported");
+    }
+    item.insert("request".into(), Value::Object(req));
+    Value::Object(item)
+}
+
+fn export_auth(auth: &Auth) -> Option<Value> {
+    let entry = |k: &str, v: &str| json!({"key": k, "value": v, "type": "string"});
+    match auth {
+        Auth::None => None,
+        Auth::Bearer { token } => {
+            Some(json!({"type": "bearer", "bearer": [entry("token", token)]}))
+        }
+        Auth::Basic { username, password } => Some(json!({
+            "type": "basic",
+            "basic": [entry("username", username), entry("password", password)],
+        })),
+        Auth::ApiKey {
+            name,
+            value,
+            location,
+        } => {
+            let place = match location {
+                ApiKeyLocation::Header => "header",
+                ApiKeyLocation::Query => "query",
+            };
+            Some(json!({
+                "type": "apikey",
+                "apikey": [entry("key", name), entry("value", value), entry("in", place)],
+            }))
+        }
+    }
+}
+
+fn export_body(body: &Body) -> Option<Value> {
+    let raw = |text: &str, lang: &str| json!({"mode": "raw", "raw": text, "options": {"raw": {"language": lang}}});
+    match body {
+        Body::None => None,
+        Body::Json(t) => Some(raw(t, "json")),
+        Body::Xml(t) => Some(raw(t, "xml")),
+        Body::Text(t) => Some(raw(t, "text")),
+        Body::FormUrlEncoded(list) => {
+            Some(json!({"mode": "urlencoded", "urlencoded": kv_entries(list, false)}))
+        }
+        Body::Multipart(list) => {
+            Some(json!({"mode": "formdata", "formdata": kv_entries(list, true)}))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,9 +887,17 @@ mod tests {
             "{text:#?}"
         );
         assert!(has("Orders / List orders: 1 saved example"), "{text:#?}");
-        assert!(
-            has("Orders / List orders: disabled query parameter(s) dropped: debug"),
-            "{text:#?}"
+        let Item::Request(list) = &orders.items[0] else {
+            panic!()
+        };
+        assert_eq!(list.spec.url, "{{base_url}}/orders?page=1");
+        assert_eq!(
+            list.spec.query,
+            vec![KeyValue {
+                name: "debug".into(),
+                value: "1".into(),
+                enabled: false
+            }]
         );
         assert!(has("Orders / Upload: auth type \"oauth2\""), "{text:#?}");
         assert!(has("Orders / Upload: file field \"file\""), "{text:#?}");
@@ -658,5 +959,188 @@ mod tests {
             import_environment("{}"),
             Err(PostmanError::NotAnEnvironment)
         ));
+    }
+
+    fn sample() -> Collection {
+        let mut c = Collection::new("Round trip");
+        let mut list = RequestSpec::new(Method::Get, "{{base_url}}/orders?page=1");
+        list.query = vec![
+            KeyValue::new("limit", "{{page_size}}"),
+            KeyValue {
+                name: "debug".into(),
+                value: "1".into(),
+                enabled: false,
+            },
+        ];
+        list.headers = vec![
+            KeyValue::new("Accept", "application/json"),
+            KeyValue::new("X-Api-Key", "literal-header-secret"),
+        ];
+        list.auth = Auth::Bearer {
+            token: "{{token}}".into(),
+        };
+        list.settings.verify_tls = false;
+        list.settings.max_redirects = 3;
+        let mut create = RequestSpec::new(Method::Post, "{{base_url}}/orders");
+        create.auth = Auth::Basic {
+            username: "u".into(),
+            password: "literal-password".into(),
+        };
+        create.body = Body::Json("{\"qty\": 1}".into());
+        create.settings.timeout = std::time::Duration::from_secs(5);
+        let mut form = RequestSpec::new(Method::Custom("PURGE".into()), "https://x.test/f");
+        form.body = Body::FormUrlEncoded(vec![KeyValue::new("a", "1")]);
+        form.auth = Auth::ApiKey {
+            name: "key".into(),
+            value: "{{api_key}}".into(),
+            location: ApiKeyLocation::Query,
+        };
+        let req = |name: &str, spec| {
+            Item::Request(SavedRequest {
+                id: new_id(),
+                name: name.into(),
+                spec,
+            })
+        };
+        c.items = vec![
+            Item::Folder(Folder {
+                name: "Orders".into(),
+                items: vec![req("List", list), req("Create", create)],
+            }),
+            req("Purge", form),
+        ];
+        c.variables = vec![
+            EnvVar::new("page_size", "20"),
+            EnvVar::secret("partner_key", "collection-secret"),
+        ];
+        c
+    }
+
+    #[test]
+    fn export_has_no_literal_secrets_and_reports_them() {
+        let e = export_collection(&sample());
+        for secret in [
+            "literal-header-secret",
+            "literal-password",
+            "collection-secret",
+        ] {
+            assert!(!e.json.contains(secret), "{secret} leaked:\n{}", e.json);
+        }
+        assert!(e.json.contains("{{token}}"), "references are kept");
+        let text: Vec<String> = e
+            .notes
+            .iter()
+            .map(|n| format!("{}: {}", n.location, n.message))
+            .collect();
+        assert_eq!(
+            text,
+            vec![
+                "Orders / List: secret value(s) left empty: header.x-api-key",
+                "Orders / Create: secret value(s) left empty: auth.password",
+                "Orders / Create: timeout (5000 ms) not exported: Postman has no per-request timeout",
+                ": secret value(s) left empty: partner_key",
+            ]
+        );
+    }
+
+    #[test]
+    fn export_then_import_round_trips() {
+        let original = sample();
+        let e = export_collection(&original);
+        let v: Value = serde_json::from_str(&e.json).unwrap();
+        assert_eq!(v["info"]["schema"], SCHEMA_V21);
+        assert_eq!(
+            v["item"][0]["item"][0]["request"]["url"]["raw"],
+            "{{base_url}}/orders?page=1&limit={{page_size}}"
+        );
+        assert_eq!(
+            v["item"][0]["item"][0]["request"]["url"]["query"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+
+        let back = import_collection(&e.json).unwrap();
+        let c = back.collection;
+        assert_eq!(c.name, original.name);
+        let Item::Folder(orders) = &c.items[0] else {
+            panic!()
+        };
+        let Item::Request(list) = &orders.items[0] else {
+            panic!()
+        };
+        // Enabled query params come back as part of the URL (as Postman shows them).
+        assert_eq!(
+            list.spec.url,
+            "{{base_url}}/orders?page=1&limit={{page_size}}"
+        );
+        assert_eq!(list.spec.query.len(), 1);
+        assert!(!list.spec.query[0].enabled);
+        assert_eq!(list.spec.headers[1].value, "", "secret header left empty");
+        assert_eq!(
+            list.spec.auth,
+            Auth::Bearer {
+                token: "{{token}}".into()
+            }
+        );
+        assert!(!list.spec.settings.verify_tls);
+        assert_eq!(list.spec.settings.max_redirects, 3);
+
+        let Item::Request(create) = &orders.items[1] else {
+            panic!()
+        };
+        assert_eq!(create.spec.method, Method::Post);
+        assert_eq!(create.spec.body, Body::Json("{\"qty\": 1}".into()));
+        assert_eq!(
+            create.spec.auth,
+            Auth::Basic {
+                username: "u".into(),
+                password: String::new()
+            }
+        );
+
+        let Item::Request(purge) = &c.items[1] else {
+            panic!()
+        };
+        let Item::Request(orig_purge) = &original.items[1] else {
+            panic!()
+        };
+        assert_eq!(
+            purge.spec, orig_purge.spec,
+            "requests without secrets survive unchanged"
+        );
+
+        assert_eq!(c.variables[0], EnvVar::new("page_size", "20"));
+        assert!(c.variables[1].secret);
+        assert_eq!(c.variables[1].value, "");
+        assert!(
+            back.notes
+                .iter()
+                .any(|n| n.message.contains("strictSSL: false")),
+            "turning TLS verification off is reported on import"
+        );
+    }
+
+    #[test]
+    fn environment_export_round_trips_without_secrets() {
+        let mut env = Environment::new("Staging");
+        env.vars = vec![
+            EnvVar::new("base_url", "https://staging.test"),
+            EnvVar::secret("token", "s3cret"),
+        ];
+        env.vars.push(EnvVar {
+            enabled: false,
+            ..EnvVar::new("old", "x")
+        });
+        let e = export_environment(&env);
+        assert!(!e.json.contains("s3cret"));
+        assert_eq!(e.notes.len(), 1);
+        assert_eq!(e.notes[0].location, "Staging");
+        let back = import_environment(&e.json).unwrap();
+        assert_eq!(back.name, "Staging");
+        assert_eq!(back.vars[0], env.vars[0]);
+        assert!(back.vars[1].secret && back.vars[1].value.is_empty());
+        assert!(!back.vars[2].enabled);
     }
 }

@@ -3,7 +3,7 @@
 //! Dialogs with state are small views (`Render`) placed inside a dialog, so
 //! they re-render on their own changes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::component::{
@@ -21,6 +21,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use oxide_core::RequestSpec;
 use oxide_core::collection::{Collection, EnvVar, Environment, Item};
+use oxide_core::postman::{Export, ImportNote};
 
 use crate::request_tab::RequestTab;
 use crate::sidebar::Target;
@@ -561,6 +562,29 @@ impl Render for EnvEditor {
                         .child(div().w(px(220.)).child(Input::new(&self.name).small()))
                         .child(div().flex_1())
                         .child(
+                            Button::new("export-env")
+                                .ghost()
+                                .xsmall()
+                                .label("Export…")
+                                .tooltip("Export this environment as a Postman environment (without secret values)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.commit(cx);
+                                    let Some(env) = this.selected.and_then(|ix| this.envs.get(ix)) else {
+                                        return;
+                                    };
+                                    let export = oxide_core::postman::export_environment(env);
+                                    open_export(
+                                        this.workspace.clone(),
+                                        "Export environment",
+                                        format!("environment \"{}\"", env.name),
+                                        export_file_name(&env.name, "postman_environment.json"),
+                                        export,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
                             Button::new("delete-env")
                                 .ghost()
                                 .xsmall()
@@ -905,24 +929,18 @@ fn apply_import(
             let name = imp.collection.name.clone();
             let count = imp.collection.request_count();
             ws.add_collection(imp.collection, window, cx);
-            let lines: Vec<String> = imp
-                .notes
-                .iter()
-                .map(|n| {
-                    let at = if n.location.is_empty() {
-                        "Collection"
-                    } else {
-                        n.location.as_str()
-                    };
-                    format!("{at}: {}", n.message)
-                })
-                .collect();
             let summary =
                 format!("Imported \"{name}\" with {count} request(s). Scripts were not run.");
-            if lines.is_empty() {
+            if imp.notes.is_empty() {
                 ws.toast(summary, window, cx);
             } else {
-                report(window, cx, summary, lines);
+                report(
+                    window,
+                    cx,
+                    "Import report",
+                    summary,
+                    report_lines(&imp.notes),
+                );
             }
         }
         Imported::Environment(env) => {
@@ -942,10 +960,16 @@ fn apply_import(
 }
 
 /// The full import report, in a dialog the user dismisses.
-fn report(window: &mut Window, cx: &mut App, summary: String, lines: Vec<String>) {
+fn report(
+    window: &mut Window,
+    cx: &mut App,
+    title: &'static str,
+    summary: String,
+    lines: Vec<String>,
+) {
     window.open_dialog(cx, move |dialog, _, cx| {
         let muted = cx.theme().muted_foreground;
-        dialog.title("Import report").w(px(640.)).child(
+        dialog.title(title).w(px(640.)).child(
             v_flex()
                 .gap_2()
                 .child(div().text_sm().child(summary.clone()))
@@ -1053,4 +1077,263 @@ pub fn import(_ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspa
     window.open_dialog(cx, move |dialog, _, _| {
         dialog.title("Import").w(px(620.)).child(form.clone())
     });
+}
+
+fn report_lines(notes: &[ImportNote]) -> Vec<String> {
+    notes
+        .iter()
+        .map(|n| {
+            let at = if n.location.is_empty() {
+                "Collection"
+            } else {
+                n.location.as_str()
+            };
+            format!("{at}: {}", n.message)
+        })
+        .collect()
+}
+
+// ---- export ------------------------------------------------------------------
+
+struct ExportForm {
+    workspace: WeakEntity<Workspace>,
+    /// What is exported, for messages ("collection \"Shop\"").
+    what: String,
+    export: Export,
+    path: Entity<InputState>,
+    error: Option<SharedString>,
+    /// The file exists and the user has been told; the next click replaces it.
+    replace: Option<PathBuf>,
+    busy: bool,
+}
+
+impl ExportForm {
+    fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = expand_home(self.path.read(cx).value().trim());
+        let dir = current
+            .parent()
+            .filter(|d| d.is_dir())
+            .map(Path::to_path_buf)
+            .or_else(dirs_home)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let name = current.file_name().map(|n| n.to_string_lossy().to_string());
+        let rx = cx.prompt_for_new_path(&dir, name.as_deref());
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = rx.await;
+            this.update_in(cx, |this, window, cx| match picked {
+                Ok(Ok(Some(p))) => {
+                    let p = p.display().to_string();
+                    this.path.update(cx, |s, cx| s.set_value(p, window, cx));
+                    this.replace = None;
+                    cx.notify();
+                }
+                Ok(Ok(None)) | Err(_) => {}
+                Ok(Err(e)) => {
+                    this.error = Some(
+                        format!("The file dialog is not available ({e}). Enter the path instead.")
+                            .into(),
+                    );
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        let raw = self.path.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.error = Some("Enter a file path.".into());
+            cx.notify();
+            return;
+        }
+        let path = expand_home(&raw);
+        if path.is_dir() {
+            self.error = Some(format!("{} is a folder.", path.display()).into());
+            cx.notify();
+            return;
+        }
+        if path.exists() && self.replace.as_ref() != Some(&path) {
+            self.error = Some(
+                format!(
+                    "{} exists. Click Export again to replace it.",
+                    path.display()
+                )
+                .into(),
+            );
+            self.replace = Some(path);
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        cx.notify();
+        let json = self.export.json.clone();
+        let target = path.clone();
+        let task = cx.background_spawn(async move { std::fs::write(&target, json) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Err(e) => {
+                        this.error = Some(format!("{}: {e}", path.display()).into());
+                        cx.notify();
+                    }
+                    Ok(()) => {
+                        close(window, cx);
+                        let summary = format!(
+                            "Exported {} to {} in Postman format. Credentials are never exported.",
+                            this.what,
+                            path.display()
+                        );
+                        if this.export.notes.is_empty() {
+                            this.workspace
+                                .update(cx, |ws, cx| ws.toast(summary, window, cx))
+                                .ok();
+                        } else {
+                            report(
+                                window,
+                                cx,
+                                "Export report",
+                                summary,
+                                report_lines(&this.export.notes),
+                            );
+                        }
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+impl Render for ExportForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let this = cx.entity().downgrade();
+        v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.path).small()))
+                    .child(
+                        Button::new("export-browse")
+                            .small()
+                            .label("Browse…")
+                            .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
+                    ),
+            )
+            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                "Credentials (secret variables, auth values, sensitive headers and query \
+                 parameters) are left empty; {{variable}} references are kept. Everything \
+                 that is left out is listed afterwards.",
+            ))
+            .when_some(self.error.clone(), |el, e| {
+                el.child(div().text_sm().text_color(theme.danger).child(e))
+            })
+            .child(footer(
+                close,
+                if self.busy { "Exporting…" } else { "Export" },
+                false,
+                move |window, cx| {
+                    this.update(cx, |f, cx| {
+                        if !f.busy {
+                            f.run(window, cx);
+                        }
+                    })
+                    .ok();
+                },
+            ))
+    }
+}
+
+/// A file name for an export: the name with anything unusual replaced.
+fn export_file_name(name: &str, suffix: &str) -> String {
+    let mut stem = String::new();
+    for c in name.chars() {
+        if c.is_alphanumeric() || c == '_' {
+            stem.push(c);
+        } else if !stem.is_empty() && !stem.ends_with('-') {
+            stem.push('-');
+        }
+    }
+    let stem = stem.trim_end_matches('-');
+    let stem = if stem.is_empty() { "export" } else { stem };
+    format!("{stem}.{suffix}")
+}
+
+fn open_export(
+    workspace: WeakEntity<Workspace>,
+    title: &'static str,
+    what: String,
+    file_name: String,
+    export: Export,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let dir = dirs_home().map(|h| {
+        let downloads = h.join("Downloads");
+        if downloads.is_dir() { downloads } else { h }
+    });
+    let default = dir
+        .map(|d| d.join(&file_name))
+        .unwrap_or_else(|| PathBuf::from(&file_name));
+    let form = cx.new(|cx| ExportForm {
+        workspace,
+        what,
+        export,
+        path: cx.new(|cx| InputState::new(window, cx).default_value(default.display().to_string())),
+        error: None,
+        replace: None,
+        busy: false,
+    });
+    window.open_dialog(cx, move |dialog, _, _| {
+        dialog.title(title).w(px(620.)).child(form.clone())
+    });
+}
+
+pub fn export_collection(
+    ws: &mut Workspace,
+    cid: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(c) = ws.collections.iter().find(|c| c.id == cid) else {
+        return;
+    };
+    let export = oxide_core::postman::export_collection(c);
+    let file = export_file_name(&c.name, "postman_collection.json");
+    let what = format!("collection \"{}\"", c.name);
+    open_export(
+        cx.entity().downgrade(),
+        "Export collection",
+        what,
+        file,
+        export,
+        window,
+        cx,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn export_file_names() {
+        assert_eq!(
+            export_file_name("Shop API (local)", "json"),
+            "Shop-API-local.json"
+        );
+        assert_eq!(export_file_name("  ", "json"), "export.json");
+        assert_eq!(
+            export_file_name("Bestellungen Ü", "json"),
+            "Bestellungen-Ü.json"
+        );
+    }
 }

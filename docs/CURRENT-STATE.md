@@ -43,13 +43,15 @@ screenshots (and, for storage, by inspecting the files written).
 | Postman Collection v2.0/v2.1 import with a report of everything not imported (scripts are never imported or run) | tests + UI |
 | Postman environment import (secret type → credential store) | tests + UI |
 | cURL import (paste) and copy as cURL | tests + UI |
+| Export collection (context menu) and environment (environment editor) in Postman format; credentials left empty and listed in an export report; asks before replacing a file | tests (incl. export → import round trip) + UI (exported, re-imported, files identical except ids) |
+| Postman request settings `strictSSL`, `followRedirects`, `maxRedirects` imported and exported; disabled query parameters kept as disabled | tests |
 
-Test suite: 71 tests (`cargo test --workspace`), clippy clean.
+Test suite: 75 tests (`cargo test --workspace`), clippy clean.
 
 ## Implemented but not fully tested
 
 - Copy response / copy as cURL (clipboard content not read back headlessly)
-- Save response and "Browse…" in the import dialog (native file dialogs not exercised headlessly)
+- Save response and "Browse…" in the import/export dialogs (native file dialogs not exercised headlessly)
 - "Reveal in file manager"
 - Closing the window with the title-bar button asks like Ctrl+Q (no window manager in the headless session)
 - Classification of expired / not-yet-valid / hostname-mismatch / revoked
@@ -59,7 +61,7 @@ Test suite: 71 tests (`cargo test --workspace`), clippy clean.
 
 ## Missing (rest of Phase 2 and later)
 
-Export (native and Postman), response search for very large bodies, JSON tree view,
+Response search for very large bodies, JSON tree view,
 XML formatting, multipart file fields, path variables (`:id`), global search across collections, settings screen,
 opening a collection directory from a Git checkout, OAuth 2.0.
 
@@ -102,5 +104,5 @@ Local test server: `cargo run --release -p oxide-http --example test_server` (po
 
 ## Next concrete step
 
-Verify on macOS (Apple Silicon) and Windows. Then: export (native + Postman),
-response search / JSON tree / XML formatting.
+Verify on macOS (Apple Silicon) and Windows. Then: response search, JSON tree,
+XML formatting.

@@ -466,6 +466,7 @@ fn row_menu(
             .item(item("New request", ws, kind, MenuAction::NewRequest))
             .item(item("New folder…", ws, kind, MenuAction::NewFolder))
             .item(item("Variables…", ws, kind, MenuAction::Variables))
+            .item(item("Export to Postman…", ws, kind, MenuAction::Export))
             .separator()
             .item(item("Rename…", ws, kind, MenuAction::Rename))
             .item(item("Duplicate", ws, kind, MenuAction::Duplicate))
@@ -486,6 +487,7 @@ pub enum MenuAction {
     NewRequest,
     NewFolder,
     Variables,
+    Export,
     Reveal,
 }
 
@@ -661,6 +663,11 @@ impl Workspace {
                 let RowKind::Tree(t) = kind else { return };
                 let cid = t.cid().to_string();
                 crate::dialogs::collection_variables(self, &cid, window, cx);
+            }
+            MenuAction::Export => {
+                let RowKind::Tree(t) = kind else { return };
+                let cid = t.cid().to_string();
+                crate::dialogs::export_collection(self, &cid, window, cx);
             }
             MenuAction::Reveal => {
                 if let Some(files) = &self.files {

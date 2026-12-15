@@ -15,13 +15,13 @@ Done (see CURRENT-STATE for how each was verified):
 - ✅ History in SQLite with retention and size limits; secrets stripped
 - ✅ Import: Postman Collection v2.0/v2.1 and environments with an import report (scripts never imported or run); cURL import; copy as cURL
 - ✅ Sidebar (collections tree, history, filter, context menus); settings remembered (environment, layout, theme)
+- ✅ Export collections and environments in Postman format (credentials left empty and reported); the native format is the collection folder itself
 
 Open:
-1. Export: native (zip/dir) and Postman v2.1
-2. Response search, JSON tree view, XML formatting (quick-xml)
-3. Multipart file fields, path variables (`:id`)
-4. Global search across collections and history; open a collection directory from a Git checkout
-5. Verify on macOS (Apple Silicon) and Windows
+1. Response search, JSON tree view, XML formatting (quick-xml)
+2. Multipart file fields, path variables (`:id`)
+3. Global search across collections and history; open a collection directory from a Git checkout
+4. Verify on macOS (Apple Silicon) and Windows
 
 ## Phase 3 – Professional diagnostics
 Separate TCP connect and TLS handshake timing, certificate inspection (chain, SANs,

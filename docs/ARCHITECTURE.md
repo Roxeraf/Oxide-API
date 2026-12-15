@@ -51,6 +51,9 @@ settings.toml                             active environment, layout
   Before storing, secrets are stripped with the same slot logic (`take_secrets`), and
   bodies above 256 KiB are dropped (`redacted` column says what was removed).
   Retention: 1000 entries, 30 days; pruning runs on every insert.
+- **Exports** (Postman collection v2.1, Postman environment) strip literal secrets
+  with the same slot logic and list every value left empty; `{{variable}}`
+  references are kept. Existing files are only replaced after a second confirmation.
 - **Imports:** Postman scripts are never imported or executed; every dropped or
   converted feature produces an `ImportNote` shown in an import report. Import
   files are limited to 64 MB.
