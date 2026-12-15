@@ -2,8 +2,11 @@
 //! formatting. No I/O and no UI dependencies, so the desktop app, a future
 //! CLI and a future MCP server can all share it.
 
+pub mod collection;
+pub mod curl;
 pub mod format;
 pub mod model;
+pub mod postman;
 pub mod resolve;
 pub mod text_index;
 pub mod vars;
