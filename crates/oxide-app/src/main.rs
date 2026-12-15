@@ -35,6 +35,17 @@ actions!(
         NewTab,
         CloseTab,
         Quit,
+        NextTab,
+        PrevTab,
+        ReopenClosedTab,
+        DuplicateTab,
+        FocusFilter,
+        ToggleSidebar,
+        ToggleLayout,
+        CopyResponseBody,
+        ShowShortcuts,
+        FilterUp,
+        FilterDown,
         // Command palette and the commands only it (or a shortcut) reaches.
         OpenPalette,
         OpenCommands,
@@ -45,10 +56,83 @@ actions!(
         EditEnvironments,
         ExportAll,
         NewCollection,
-        ToggleLayout,
         ClearHistory
     ]
 );
+
+/// Activates the tab at this index (Ctrl+1…9; 8 means the last tab).
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = oxide, no_json)]
+pub struct ActivateTab(pub usize);
+
+/// Shows a section of the request editor (Alt+1…7).
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = oxide, no_json)]
+pub struct ShowRequestSection(pub usize);
+
+/// Shows a response tab: 0 Body, 1 Headers, 2 Timing.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = oxide, no_json)]
+pub struct ShowResponseTab(pub usize);
+
+/// Every shortcut, for the overview dialog (Ctrl+/). Keys are spelled for this platform.
+pub fn shortcut_list() -> Vec<(&'static str, &'static str, String)> {
+    let m = |k: &str| {
+        if cfg!(target_os = "macos") {
+            k.replace("Mod+", "⌘")
+                .replace("Shift+", "⇧")
+                .replace("Alt+", "⌥")
+        } else {
+            k.replace("Mod+", "Ctrl+")
+        }
+    };
+    vec![
+        ("Request", "Send request", m("Mod+Enter")),
+        ("Request", "Cancel request", "Esc".into()),
+        ("Request", "Focus URL", m("Mod+L")),
+        ("Request", "Save request", m("Mod+S")),
+        ("Request", "Save request as…", m("Mod+Shift+S")),
+        ("Request", "Copy as cURL", m("Mod+Alt+C")),
+        (
+            "Request",
+            "Params, Headers, Body, Auth, Settings, Docs, Examples",
+            m("Alt+1 … Alt+7"),
+        ),
+        (
+            "Response",
+            "Body, Headers, Timing",
+            m("Alt+Shift+B / H / T"),
+        ),
+        ("Response", "Copy response body", m("Mod+Shift+C")),
+        ("Response", "Search in response (when focused)", m("Mod+F")),
+        ("Tabs", "New tab", m("Mod+T")),
+        ("Tabs", "Close tab", m("Mod+W")),
+        ("Tabs", "Reopen closed tab", m("Mod+Shift+T")),
+        ("Tabs", "Duplicate tab", m("Mod+D")),
+        (
+            "Tabs",
+            "Next / previous tab",
+            "Ctrl+Tab / Ctrl+Shift+Tab".into(),
+        ),
+        ("Tabs", "Go to tab 1…8 / last tab", m("Mod+1 … Mod+9")),
+        ("Navigation", "Find request (filter, ↑↓, Enter)", m("Mod+P")),
+        ("Navigation", "Show or hide sidebar", m("Mod+B")),
+        ("Navigation", "Side by side / stacked layout", m("Mod+\\")),
+        ("Navigation", "Keyboard shortcuts", m("Mod+/")),
+        (
+            "Palette",
+            "Command palette: tabs, requests, history, commands",
+            m("Mod+K"),
+        ),
+        (
+            "Palette",
+            "Commands only (or type > in the palette)",
+            m("Mod+Shift+P"),
+        ),
+        ("Palette", "Switch environment", m("Mod+E")),
+        ("Palette", "Import Postman file or cURL", m("Mod+O")),
+    ]
+}
 
 /// Process-wide services handed to views. No globals beyond this.
 #[derive(Clone)]
@@ -153,6 +237,23 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(key!("t"), NewTab, None),
         KeyBinding::new(key!("w"), CloseTab, None),
         KeyBinding::new(key!("q"), Quit, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+        KeyBinding::new("ctrl-pagedown", NextTab, None),
+        KeyBinding::new("ctrl-pageup", PrevTab, None),
+        KeyBinding::new(key!("shift-t"), ReopenClosedTab, None),
+        KeyBinding::new(key!("d"), DuplicateTab, None),
+        KeyBinding::new(key!("p"), FocusFilter, None),
+        KeyBinding::new(key!("b"), ToggleSidebar, None),
+        KeyBinding::new(key!("\\"), ToggleLayout, None),
+        KeyBinding::new(key!("shift-c"), CopyResponseBody, None),
+        KeyBinding::new(key!("/"), ShowShortcuts, None),
+        KeyBinding::new("alt-shift-b", ShowResponseTab(0), None),
+        KeyBinding::new("alt-shift-h", ShowResponseTab(1), None),
+        KeyBinding::new("alt-shift-t", ShowResponseTab(2), None),
+        // Arrow keys move the selection in the sidebar while the filter is focused.
+        KeyBinding::new("up", FilterUp, Some("SidebarFilter > Input")),
+        KeyBinding::new("down", FilterDown, Some("SidebarFilter > Input")),
         KeyBinding::new(key!("k"), OpenPalette, None),
         KeyBinding::new(key!("shift-p"), OpenCommands, None),
         KeyBinding::new(key!("e"), SwitchEnvironment, None),
@@ -160,6 +261,31 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(key!("o"), Import, None),
         KeyBinding::new(key!("alt-c"), CopyAsCurl, None),
     ]);
+    let tabs = [
+        key!("1"),
+        key!("2"),
+        key!("3"),
+        key!("4"),
+        key!("5"),
+        key!("6"),
+        key!("7"),
+        key!("8"),
+        key!("9"),
+    ];
+    let sections = [
+        "alt-1", "alt-2", "alt-3", "alt-4", "alt-5", "alt-6", "alt-7",
+    ];
+    cx.bind_keys(
+        tabs.iter()
+            .enumerate()
+            .map(|(ix, k)| KeyBinding::new(k, ActivateTab(ix), None)),
+    );
+    cx.bind_keys(
+        sections
+            .iter()
+            .enumerate()
+            .map(|(ix, k)| KeyBinding::new(k, ShowRequestSection(ix), None)),
+    );
 }
 
 fn init_logging() {

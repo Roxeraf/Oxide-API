@@ -12,7 +12,7 @@ use gpui_kit::component::{
     ActiveTheme as _, IndexPath, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::InputState,
+    input::{InputEvent, InputState},
     notification::Notification,
     resizable::{h_resizable, resizable_panel},
     select::{Select, SelectEvent, SelectState},
@@ -27,9 +27,11 @@ use oxide_storage::{FileStore, History, HistoryEntry, HistoryLimits, KeyringStor
 use crate::command_palette::{self, Mode as PaletteMode, Target as PaletteTarget};
 use crate::request_tab::{Origin, RequestTab, TabEvent};
 use crate::{
-    CancelRequest, ClearHistory, CloseTab, CopyAsCurl, EditEnvironments, ExportAll, FocusUrl,
-    Import, NewCollection, NewTab, OpenCommands, OpenPalette, Quit, SaveRequest, SaveRequestAs,
-    SendRequest, Services, SwitchEnvironment, ToggleLayout, ToggleTheme, style,
+    ActivateTab, CancelRequest, ClearHistory, CloseTab, CopyAsCurl, CopyResponseBody, DuplicateTab,
+    EditEnvironments, ExportAll, FilterDown, FilterUp, FocusFilter, FocusUrl, Import,
+    NewCollection, NewTab, NextTab, OpenCommands, OpenPalette, PrevTab, Quit, ReopenClosedTab,
+    SaveRequest, SaveRequestAs, SendRequest, Services, ShowRequestSection, ShowResponseTab,
+    ShowShortcuts, SwitchEnvironment, ToggleLayout, ToggleSidebar, ToggleTheme, style,
 };
 
 pub const NO_ENVIRONMENT: &str = "No environment";
@@ -41,6 +43,16 @@ pub enum Destination {
     New(String),
 }
 const HISTORY_SHOWN: u32 = 300;
+/// How many closed tabs Ctrl+Shift+T can bring back.
+const CLOSED_KEPT: usize = 20;
+
+/// A closed tab, kept so it can be reopened.
+struct ClosedTab {
+    name: SharedString,
+    spec: RequestSpec,
+    origin: Option<Origin>,
+    dirty: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SidebarMode {
@@ -69,6 +81,13 @@ pub struct Workspace {
     pub(crate) collapsed: HashSet<String>,
     pub(crate) sidebar_rows: Vec<crate::sidebar::Row>,
     pub(crate) sidebar_scroll: UniformListScrollHandle,
+    /// Row picked with the arrow keys while the filter has focus; `None`
+    /// means the first request that matches.
+    pub(crate) sidebar_cursor: Option<usize>,
+    sidebar_visible: bool,
+    closed: Vec<ClosedTab>,
+    /// Tab under the mouse, which shows its close button.
+    hovered_tab: Option<usize>,
     /// Why secrets cannot be saved, if the OS credential store is unavailable.
     pub(crate) store_warning: Option<String>,
     loading: bool,
@@ -168,6 +187,17 @@ impl Workspace {
                 },
             ),
             cx.observe(&filter, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&filter, window, |this, _, ev: &InputEvent, window, cx| {
+                match ev {
+                    InputEvent::Change => {
+                        // A new filter starts the selection at the first match.
+                        this.sidebar_cursor = None;
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => this.open_sidebar_cursor(window, cx),
+                    _ => {}
+                }
+            }),
         ];
 
         let mut this = Self {
@@ -190,6 +220,10 @@ impl Workspace {
             collapsed: HashSet::new(),
             sidebar_rows: Vec::new(),
             sidebar_scroll: UniformListScrollHandle::new(),
+            sidebar_cursor: None,
+            sidebar_visible: true,
+            closed: Vec::new(),
+            hovered_tab: None,
             store_warning: None,
             loading: true,
             _subscriptions: subscriptions,
@@ -418,6 +452,23 @@ impl Workspace {
         }
         let tab = self.tabs.remove(ix);
         tab.update(cx, |t, cx| t.cancel(cx));
+        {
+            let t = tab.read(cx);
+            // Untouched empty tabs are not worth reopening.
+            if let Ok(spec) = t.spec(cx)
+                && (t.origin.is_some() || t.dirty || !spec.url.is_empty())
+            {
+                self.closed.push(ClosedTab {
+                    name: t.name.clone(),
+                    spec,
+                    origin: t.origin.clone(),
+                    dirty: t.dirty,
+                });
+                if self.closed.len() > CLOSED_KEPT {
+                    self.closed.remove(0);
+                }
+            }
+        }
         if self.tabs.is_empty() {
             self.new_tab(window, cx);
         }
@@ -425,6 +476,134 @@ impl Workspace {
             self.active = self.active.saturating_sub(1).min(self.tabs.len() - 1);
         }
         self.activate(self.active, window, cx);
+    }
+
+    /// Ctrl+Tab / Ctrl+Shift+Tab, wrapping around.
+    fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.tabs.len();
+        if n > 1 {
+            let ix = if forward {
+                (self.active + 1) % n
+            } else {
+                (self.active + n - 1) % n
+            };
+            self.activate(ix, window, cx);
+        }
+    }
+
+    /// Ctrl+Shift+T: brings back the most recently closed tab.
+    fn reopen_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(closed) = self.closed.pop() else {
+            self.toast("No closed tabs to reopen", window, cx);
+            return;
+        };
+        // A saved request that is open again is just focused.
+        if let Some(o) = &closed.origin
+            && let Some(ix) = self
+                .tabs
+                .iter()
+                .position(|t| t.read(cx).origin.as_ref() == Some(o))
+        {
+            self.activate(ix, window, cx);
+            return;
+        }
+        let tab = self.new_tab(window, cx);
+        tab.update(cx, |t, cx| {
+            t.load(
+                &closed.name,
+                &closed.spec,
+                closed.origin.clone(),
+                window,
+                cx,
+            );
+            if closed.dirty {
+                t.mark_dirty(cx);
+            }
+        });
+        self.refresh_tab_context(&tab, cx);
+        self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    /// Ctrl+D: opens an unsaved copy of the active tab's request.
+    fn duplicate_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab().cloned() else {
+            return;
+        };
+        let spec = match tab.read(cx).spec(cx) {
+            Ok(s) => s,
+            Err(e) => {
+                tab.update(cx, |t, cx| t.show_validation(Some(e), cx));
+                return;
+            }
+        };
+        let t = tab.read(cx);
+        // An unsaved tab stays "Untitled" so the strip keeps showing its URL path.
+        let name = if t.origin.is_none() && t.name.as_ref() == "Untitled" {
+            "Untitled".to_string()
+        } else {
+            format!("{} (copy)", t.name)
+        };
+        let copy = self.new_tab(window, cx);
+        copy.update(cx, |t, cx| {
+            t.load(&name, &spec, None, window, cx);
+            t.mark_dirty(cx);
+        });
+        self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    // ---- sidebar keyboard navigation ----
+
+    /// Ctrl+P: shows the sidebar and puts the cursor into the filter.
+    fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_visible = true;
+        self.sidebar_cursor = None;
+        self.filter.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn move_sidebar_cursor(&mut self, down: bool, cx: &mut Context<Self>) {
+        let n = self.sidebar_rows.len();
+        if n == 0 {
+            return;
+        }
+        let ix = match (self.sidebar_cursor, down) {
+            (None, _) => self.effective_sidebar_cursor().unwrap_or(0),
+            (Some(i), true) => (i + 1).min(n - 1),
+            (Some(i), false) => i.saturating_sub(1),
+        };
+        self.sidebar_cursor = Some(ix);
+        self.sidebar_scroll.scroll_to_item(ix, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    /// The selected row: the one picked with the arrows, else the first request.
+    pub(crate) fn effective_sidebar_cursor(&self) -> Option<usize> {
+        match self.sidebar_cursor {
+            Some(ix) if ix < self.sidebar_rows.len() => Some(ix),
+            _ => self.sidebar_rows.iter().position(|r| r.is_openable()),
+        }
+    }
+
+    /// Enter in the filter: opens the selected request, or toggles the selected folder.
+    fn open_sidebar_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self
+            .effective_sidebar_cursor()
+            .and_then(|ix| self.sidebar_rows.get(ix).cloned())
+        else {
+            return;
+        };
+        if row.is_openable() {
+            self.sidebar_cursor = None;
+            self.row_clicked(&row.kind, window, cx);
+            if let Some(tab) = self.active_tab() {
+                RequestTab::focus_url(tab, window, cx);
+            }
+        } else {
+            self.row_clicked(&row.kind, window, cx);
+        }
     }
 
     /// Opens a request in a tab: focuses its tab if already open, reuses an
@@ -927,6 +1106,12 @@ impl Workspace {
         cx.notify();
     }
 
+    fn toggle_layout(&mut self, cx: &mut Context<Self>) {
+        let v = !self.vertical;
+        self.set_vertical(v, cx);
+        self.save_settings(cx);
+    }
+
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dark = !cx.theme().is_dark();
         style::set_theme(dark, window, cx);
@@ -1019,12 +1204,12 @@ impl Workspace {
                     } else {
                         "Stacked"
                     })
-                    .tooltip("Toggle request/response layout")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let v = !this.vertical;
-                        this.set_vertical(v, cx);
-                        this.save_settings(cx);
-                    })),
+                    .tooltip(if cfg!(target_os = "macos") {
+                        "Toggle request/response layout (⌘\\)"
+                    } else {
+                        "Toggle request/response layout (Ctrl+\\)"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_layout(cx))),
             )
             .child(
                 Button::new("theme")
@@ -1033,6 +1218,18 @@ impl Workspace {
                     .label(if theme.is_dark() { "Light" } else { "Dark" })
                     .tooltip("Toggle light/dark theme")
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx))),
+            )
+            .child(
+                Button::new("shortcuts")
+                    .ghost()
+                    .xsmall()
+                    .label("?")
+                    .tooltip(if cfg!(target_os = "macos") {
+                        "Keyboard shortcuts (⌘/)"
+                    } else {
+                        "Keyboard shortcuts (Ctrl+/)"
+                    })
+                    .on_click(|_, window, cx| crate::dialogs::shortcuts(window, cx)),
             )
     }
 
@@ -1067,11 +1264,17 @@ impl Workspace {
 
     fn render_tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let hovered = self.hovered_tab;
         let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
             let t = tab.read(cx);
             let method = t.method_label(cx);
             let active = ix == self.active;
             let color = style::method_color(&method, cx);
+            let label = tab_label(&t.name, &method, t.origin.is_some(), &t.url_text(cx));
+            // The close button shows on the active or hovered tab; otherwise an
+            // unsaved tab shows its dot in the same place, so nothing shifts.
+            let show_close = active || hovered == Some(ix);
+            let dirty = t.dirty;
             h_flex()
                 .id(("tab", ix))
                 .h_full()
@@ -1084,14 +1287,46 @@ impl Workspace {
                 .border_color(theme.border)
                 .text_xs()
                 .cursor_pointer()
+                .relative()
                 .when(active, |el| {
-                    el.bg(theme.background).text_color(theme.foreground)
+                    el.bg(theme.background)
+                        .text_color(theme.foreground)
+                        // Accent line on top marks the active tab.
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.))
+                                .bg(theme.primary),
+                        )
                 })
                 .when(!active, |el| {
                     el.text_color(theme.muted_foreground)
                         .hover(|s| s.bg(theme.secondary_hover))
                 })
+                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                    let next = if *over {
+                        Some(ix)
+                    } else if this.hovered_tab == Some(ix) {
+                        None
+                    } else {
+                        this.hovered_tab
+                    };
+                    if next != this.hovered_tab {
+                        this.hovered_tab = next;
+                        cx.notify();
+                    }
+                }))
                 .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_tab(ix, window, cx);
+                    }),
+                )
                 .child(
                     div()
                         .text_color(color)
@@ -1103,21 +1338,44 @@ impl Workspace {
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .child(t.name.clone()),
+                        .child(label),
                 )
-                .when(t.dirty, |el| {
-                    el.child(div().text_color(theme.warning).child("●"))
-                })
                 .child(
-                    Button::new(("close-tab", ix))
-                        .ghost()
-                        .xsmall()
-                        .label("×")
-                        .tooltip("Close tab")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close_tab(ix, window, cx);
-                        })),
+                    div()
+                        .w(px(20.))
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .map(|el| {
+                            if show_close {
+                                el.child(
+                                    Button::new(("close-tab", ix))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if dirty && hovered != Some(ix) {
+                                            "●"
+                                        } else {
+                                            "×"
+                                        })
+                                        .when(dirty && hovered != Some(ix), |b| {
+                                            b.text_color(theme.warning)
+                                        })
+                                        .tooltip(if cfg!(target_os = "macos") {
+                                            "Close tab (⌘W, middle-click)"
+                                        } else {
+                                            "Close tab (Ctrl+W, middle-click)"
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.close_tab(ix, window, cx);
+                                        })),
+                                )
+                            } else if dirty {
+                                el.text_color(theme.warning).child("●")
+                            } else {
+                                el
+                            }
+                        }),
                 )
         });
         h_flex()
@@ -1157,6 +1415,52 @@ impl Workspace {
     }
 }
 
+/// What a tab shows next to its method: the request's name, or for an
+/// unsaved request its URL path. A leading method in the name ("GET ping")
+/// is dropped because the method is shown already.
+pub(crate) fn tab_label(name: &str, method: &str, saved: bool, url: &str) -> String {
+    let name = name.trim();
+    let from_url = !saved && (name == "Untitled" || name == url.trim());
+    let label = if from_url {
+        let short = url_label(url);
+        if short.is_empty() {
+            "Untitled".to_string()
+        } else {
+            short
+        }
+    } else {
+        name.to_string()
+    };
+    match label.split_once(' ') {
+        Some((first, rest)) if first == method && !rest.trim().is_empty() => {
+            rest.trim().to_string()
+        }
+        _ => label,
+    }
+}
+
+/// `https://api.example.com/v1/orders?x=1` → `/v1/orders`; `{{base}}/json` → `/json`.
+fn url_label(url: &str) -> String {
+    let url = url.trim();
+    let no_query = url.split(['?', '#']).next().unwrap_or("");
+    let rest = match no_query.split_once("://") {
+        Some((_, r)) => r,
+        None => no_query,
+    };
+    let rest = match rest.strip_prefix("{{") {
+        Some(r) => r.split_once("}}").map(|(_, p)| p).unwrap_or(""),
+        None => rest,
+    };
+    match rest.find('/') {
+        Some(i) if rest[i..].len() > 1 => rest[i..].to_string(),
+        // No path: the host (or variable) is the most telling part.
+        _ => {
+            let host = rest.trim_end_matches('/');
+            if host.is_empty() { no_query } else { host }.to_string()
+        }
+    }
+}
+
 /// Shown while files are dragged over the window.
 fn drop_overlay(cx: &App) -> impl IntoElement {
     let theme = cx.theme();
@@ -1187,11 +1491,23 @@ fn drop_overlay(cx: &App) -> impl IntoElement {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // After a dialog closes nothing has focus, and keyboard shortcuts would
+        // stop working until the user clicks somewhere. Take the focus back.
+        if window.focused(cx).is_none() {
+            let focus = self.focus.clone();
+            window.defer(cx, move |window, cx| {
+                if window.focused(cx).is_none() {
+                    window.focus(&focus, cx);
+                }
+            });
+        }
         if self.file_drag && !cx.has_active_drag() {
             // The drag left the window without a drop.
             self.file_drag = false;
         }
-        let sidebar = crate::sidebar::render(self, window, cx);
+        let sidebar = self
+            .sidebar_visible
+            .then(|| crate::sidebar::render(self, window, cx));
         let main = v_flex()
             .size_full()
             .child(self.render_tab_strip(cx))
@@ -1266,14 +1582,67 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewCollection, window, cx| {
                 this.prompt_new_collection(window, cx)
             }))
-            .on_action(cx.listener(|this, _: &ToggleLayout, _, cx| {
-                let v = !this.vertical;
-                this.set_vertical(v, cx);
-                this.save_settings(cx);
-            }))
             .on_action(cx.listener(|this, _: &ClearHistory, window, cx| {
                 this.confirm_clear_history(window, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &NextTab, window, cx| this.cycle_tab(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PrevTab, window, cx| this.cycle_tab(false, window, cx)),
+            )
+            .on_action(cx.listener(|this, a: &ActivateTab, window, cx| {
+                // Like browsers: 9 is always the last tab.
+                let ix = if a.0 >= 8 {
+                    this.tabs.len().saturating_sub(1)
+                } else {
+                    a.0
+                };
+                this.activate(ix, window, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &ReopenClosedTab, window, cx| this.reopen_closed(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &DuplicateTab, window, cx| this.duplicate_active(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &FocusFilter, window, cx| this.focus_filter(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
+                this.sidebar_visible = !this.sidebar_visible;
+                if !this.sidebar_visible
+                    && let Some(t) = this.active_tab()
+                {
+                    RequestTab::focus_url(t, window, cx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLayout, _, cx| this.toggle_layout(cx)))
+            .on_action(cx.listener(|this, a: &ShowRequestSection, window, cx| {
+                if let Some(t) = this.active_tab().cloned() {
+                    t.update(cx, |t, cx| t.show_request_section(a.0, window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, a: &ShowResponseTab, _, cx| {
+                if let Some(t) = this.active_tab().cloned() {
+                    t.update(cx, |t, cx| t.show_response_tab(a.0, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CopyResponseBody, _, cx| {
+                if let Some(t) = this.active_tab().cloned() {
+                    t.update(cx, |t, cx| t.copy_response_body(cx));
+                }
+            }))
+            .on_action(
+                cx.listener(|_, _: &ShowShortcuts, window, cx| {
+                    crate::dialogs::shortcuts(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &FilterUp, _, cx| this.move_sidebar_cursor(false, cx)))
+            .on_action(
+                cx.listener(|this, _: &FilterDown, _, cx| this.move_sidebar_cursor(true, cx)),
+            )
             .on_drag_move::<ExternalPaths>(cx.listener(|this, _, _, cx| {
                 if !this.file_drag {
                     this.file_drag = true;
@@ -1291,18 +1660,58 @@ impl Render for Workspace {
             .text_color(cx.theme().foreground)
             .child(self.render_toolbar(cx))
             .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable("sidebar-split")
+                div().flex_1().min_h_0().child(match sidebar {
+                    Some(sidebar) => h_resizable("sidebar-split")
                         .child(
                             resizable_panel()
                                 .size(px(260.))
                                 .size_range(px(180.)..px(480.))
                                 .child(sidebar),
                         )
-                        .child(resizable_panel().child(main)),
-                ),
+                        .child(resizable_panel().child(main))
+                        .into_any_element(),
+                    None => main.into_any_element(),
+                }),
             )
             // Last, so it is painted above everything else.
             .when(self.file_drag, |el| el.child(drop_overlay(cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn tab_labels() {
+        assert_eq!(tab_label("Untitled", "GET", false, ""), "Untitled");
+        assert_eq!(
+            tab_label(
+                "Untitled",
+                "GET",
+                false,
+                "https://api.example.com/v1/orders?x=1"
+            ),
+            "/v1/orders"
+        );
+        assert_eq!(
+            tab_label("Untitled", "GET", false, "https://api.example.com"),
+            "api.example.com"
+        );
+        assert_eq!(
+            tab_label("Untitled", "GET", false, "{{base_url}}/json?limit=2"),
+            "/json"
+        );
+        assert_eq!(
+            tab_label("Untitled", "GET", false, "{{base_url}}"),
+            "{{base_url}}"
+        );
+        let url = "https://x.dev/a/b";
+        assert_eq!(tab_label(url, "GET", false, url), "/a/b");
+        assert_eq!(tab_label("GET ping", "GET", true, "https://x.dev"), "ping");
+        assert_eq!(tab_label("Get order", "GET", true, ""), "Get order");
+        assert_eq!(tab_label("GET", "GET", true, ""), "GET");
+        assert_eq!(tab_label("List orders", "GET", true, ""), "List orders");
     }
 }

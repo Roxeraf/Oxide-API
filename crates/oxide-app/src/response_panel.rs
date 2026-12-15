@@ -189,6 +189,9 @@ pub struct ResponsePanel {
     state: State,
     editor: Entity<EditorState>,
     notice: Option<SharedString>,
+    /// Why the request cannot be sent; shown in the status line instead of
+    /// pushing the layout down under the URL.
+    validation: Option<SharedString>,
 }
 
 impl EventEmitter<SaveAsExample> for ResponsePanel {}
@@ -285,6 +288,7 @@ impl ResponsePanel {
             state: State::Empty,
             editor,
             notice: None,
+            validation: None,
         }
     }
 
@@ -425,7 +429,21 @@ impl ResponsePanel {
         }
     }
 
-    fn copy_body(&mut self, cx: &mut Context<Self>) {
+    /// Shows Body (0), Headers (1) or Timing (2) of a finished response.
+    pub fn show_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let State::Done(d) = &mut self.state {
+            d.tab = match ix {
+                0 => ResponseTab::Body,
+                1 => ResponseTab::Headers,
+                // Saved examples have no timing.
+                _ if d.example.is_some() => return,
+                _ => ResponseTab::Timing,
+            };
+            cx.notify();
+        }
+    }
+
+    pub fn copy_body(&mut self, cx: &mut Context<Self>) {
         if let Some(t) = self.current_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(t.to_string()));
             self.notice = Some("Copied to clipboard".into());
@@ -466,16 +484,44 @@ impl ResponsePanel {
         .detach();
     }
 
+    pub fn set_validation(&mut self, message: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.validation != message {
+            self.validation = message;
+            cx.notify();
+        }
+    }
+
     fn render_status_line(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
+        // Same height as the request editor's tab row, so the lines align across the split.
         let row = h_flex()
-            .h(px(34.))
+            .h(px(32.))
+            .flex_none()
             .px_3()
             .gap_3()
             .text_sm()
             .border_b_1()
             .border_color(theme.border);
+        if let Some(msg) = &self.validation {
+            return row
+                .child(
+                    div()
+                        .text_color(style::failure(cx))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Cannot send"),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_color(theme.foreground)
+                        .child(msg.clone()),
+                )
+                .into_any_element();
+        }
         match &self.state {
             State::Empty => row
                 .text_color(muted)
@@ -995,9 +1041,14 @@ impl Render for ResponsePanel {
                 .text_color(muted)
                 .child("Enter a URL and press Send")
                 .child(div().text_xs().child(if cfg!(target_os = "macos") {
-                    "⌘↩ send · Esc cancel · ⌘L focus URL · ⌘F search response"
+                    "⌘↩ send · Esc cancel · ⌘L focus URL · ⌘P find request"
                 } else {
-                    "Ctrl+Enter send · Esc cancel · Ctrl+L focus URL · Ctrl+F search response"
+                    "Ctrl+Enter send · Esc cancel · Ctrl+L focus URL · Ctrl+P find request"
+                }))
+                .child(div().text_xs().child(if cfg!(target_os = "macos") {
+                    "⌘/ all keyboard shortcuts"
+                } else {
+                    "Ctrl+/ all keyboard shortcuts"
                 }))
                 .into_any_element(),
             State::Running { .. } => v_flex()

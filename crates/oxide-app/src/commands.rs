@@ -35,6 +35,14 @@ pub fn all() -> Vec<CommandSpec> {
         command!("Cancel request", ["stop", "abort"], CancelRequest),
         command!("New request tab", ["tab", "create", "open"], NewTab),
         command!("Close tab", ["tab"], CloseTab),
+        command!(
+            "Reopen closed tab",
+            ["undo", "restore", "tab"],
+            ReopenClosedTab
+        ),
+        command!("Duplicate tab", ["copy", "clone", "tab"], DuplicateTab),
+        command!("Next tab", ["switch", "tab"], NextTab),
+        command!("Previous tab", ["switch", "tab"], PrevTab),
         command!("Save request", ["store", "persist"], SaveRequest),
         command!(
             "Save request as…",
@@ -71,6 +79,11 @@ pub fn all() -> Vec<CommandSpec> {
             ToggleTheme
         ),
         command!("Clear history…", ["delete", "remove"], ClearHistory),
+        command!(
+            "Keyboard shortcuts",
+            ["help", "keys", "bindings", "cheatsheet"],
+            ShowShortcuts
+        ),
         command!("Quit Oxide API", ["exit", "close"], Quit),
     ]
 }

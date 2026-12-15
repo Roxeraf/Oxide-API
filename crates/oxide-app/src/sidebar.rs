@@ -54,11 +54,21 @@ pub enum RowKind {
 #[derive(Clone)]
 pub struct Row {
     depth: usize,
-    kind: RowKind,
+    pub kind: RowKind,
     label: SharedString,
     method: Option<SharedString>,
     detail: Option<(SharedString, Hsla)>,
     expanded: Option<bool>,
+}
+
+impl Row {
+    /// Requests and history entries open in a tab; collections and folders fold.
+    pub fn is_openable(&self) -> bool {
+        matches!(
+            self.kind,
+            RowKind::History(_) | RowKind::Tree(Target::Request { .. })
+        )
+    }
 }
 
 fn collapse_key(cid: &str, path: &[usize]) -> String {
@@ -297,7 +307,12 @@ pub fn render(ws: &mut Workspace, _window: &mut Window, cx: &mut Context<Workspa
         .border_r_1()
         .border_color(theme.border)
         .child(header)
-        .child(div().p_2().child(Input::new(&ws.filter).xsmall().cleanable(true)))
+        .child(
+            div()
+                .p_2()
+                .key_context("SidebarFilter")
+                .child(Input::new(&ws.filter).xsmall().cleanable(true)),
+        )
         .when(ws.store_warning.is_some() && mode == SidebarMode::Collections, |el| {
             el.child(
                 div()
@@ -332,6 +347,10 @@ fn render_rows(
 ) -> Vec<AnyElement> {
     let theme = cx.theme().clone();
     let ws = cx.entity().downgrade();
+    // The keyboard selection is shown only while the filter has focus.
+    let cursor = this
+        .effective_sidebar_cursor()
+        .filter(|_| this.filter.read(cx).focus_handle(cx).is_focused(_window));
     range
         .filter_map(|ix| this.sidebar_rows.get(ix).cloned().map(|row| (ix, row)))
         .map(|(ix, row)| {
@@ -348,6 +367,11 @@ fn render_rows(
                 .text_xs()
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.sidebar_accent))
+                .when(cursor == Some(ix), |el| {
+                    el.bg(theme.sidebar_accent)
+                        .border_l_2()
+                        .border_color(theme.primary)
+                })
                 .when_some(row.expanded, |el, open| {
                     el.child(
                         div()
@@ -482,7 +506,12 @@ pub enum MenuAction {
 }
 
 impl Workspace {
-    fn row_clicked(&mut self, kind: &RowKind, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn row_clicked(
+        &mut self,
+        kind: &RowKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match kind {
             RowKind::Tree(Target::Request { .. }) | RowKind::History(_) => {
                 self.menu_action(kind, MenuAction::Open, window, cx)
