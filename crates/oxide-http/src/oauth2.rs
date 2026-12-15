@@ -106,6 +106,17 @@ impl TokenCache {
         self.tokens.lock().unwrap().clear();
     }
 
+    /// Every access and refresh token held, so callers can redact them from
+    /// anything they show (e.g. an echo endpoint returning the request).
+    pub fn secret_values(&self) -> Vec<String> {
+        self.tokens
+            .lock()
+            .unwrap()
+            .values()
+            .flat_map(|t| std::iter::once(t.value.clone()).chain(t.refresh_token.clone()))
+            .collect()
+    }
+
     pub fn status(&self, key: &str) -> TokenStatus {
         match self.tokens.lock().unwrap().get(key) {
             None => TokenStatus::None,

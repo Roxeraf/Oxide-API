@@ -1,0 +1,30 @@
+[package]
+name = "oxide-cli"
+description = "Command line and MCP server for Oxide API: run saved requests from scripts and AI agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "oxide"
+path = "src/main.rs"
+
+[dependencies]
+oxide-core.workspace = true
+oxide-http = { path = "../oxide-http" }
+oxide-storage = { path = "../oxide-storage" }
+clap = { version = "4.5", features = ["derive", "env"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "io-util", "sync", "net", "signal"] }
+tokio-util.workspace = true
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json"] }
+uuid = { version = "1", features = ["v4"] }
+url.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json", "form"] }

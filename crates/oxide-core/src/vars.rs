@@ -57,6 +57,11 @@ impl Variables {
     pub fn is_empty(&self) -> bool {
         self.vars.is_empty()
     }
+
+    /// All variables, by name.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Variable)> {
+        self.vars.iter().map(|(k, v)| (k.as_str(), v))
+    }
 }
 
 /// The outcome of substituting one string.

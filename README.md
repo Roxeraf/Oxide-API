@@ -29,6 +29,8 @@ responses, understand *why* a request failed) and aims to do it exceptionally we
 - Import Postman collections (v2.0/v2.1) and environments by drag & drop or dialog, with a report of what was not
   imported (scripts are never imported or run); documentation and saved example responses come along
 - Export collections, folders or everything to Postman format without credentials; cURL import and copy as cURL
+- Command line (`oxide run "Shop" "List orders"`) and an MCP server, so Claude, ChatGPT and other
+  AI agents can use your collections without ever seeing the credentials ([docs/MCP.md](docs/MCP.md))
 
 ## Run
 
@@ -57,6 +59,17 @@ Data lives in the OS data directory (`~/.local/share/oxide-api`,
 `OXIDE_DATA_DIR`. Collections are under `collections/` and can be committed to Git.
 On Linux, secrets need a Secret Service (GNOME Keyring or KWallet).
 
+## Command line and AI agents
+
+```bash
+cargo install --path crates/oxide-cli
+oxide collections
+oxide run "Shop" "List orders" -e Dev -i
+```
+
+Claude Code: `claude mcp add oxide -- oxide mcp`. Claude Desktop, ChatGPT and the
+security model are described in [docs/MCP.md](docs/MCP.md).
+
 ## Test and benchmark
 
 ```bash
@@ -82,6 +95,7 @@ crates/oxide-core     request/collection model, {{variable}} resolution, formatt
 crates/oxide-http     HTTP engine: cancellation, timeouts, redirects, phase timing, error classification
 crates/oxide-storage  TOML collection/environment files, OS credential store, SQLite history, settings
 crates/oxide-app      desktop UI (GPUI via gpui-kit)
+crates/oxide-cli      `oxide` command line and MCP server (stdio, Streamable HTTP)
 docs/               product, architecture, roadmap, performance, current state
 ```
 
@@ -89,6 +103,7 @@ docs/               product, architecture, roadmap, performance, current state
 
 - [Product](docs/PRODUCT.md) · [Architecture](docs/ARCHITECTURE.md) · [Roadmap](docs/ROADMAP.md)
 - [Performance](docs/PERFORMANCE.md) · [Current state](docs/CURRENT-STATE.md)
+- [CLI and MCP server](docs/MCP.md)
 
 ## License
 

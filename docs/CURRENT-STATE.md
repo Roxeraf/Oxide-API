@@ -1,6 +1,6 @@
 # Current state
 
-Last updated: 2026-12-15 · Phase 0 and 1 complete, Phase 2 largely done on Linux; Postman feature parity for real-world ERP collections.
+Last updated: 2026-12-15 · Phase 0 and 1 complete, Phase 2 largely done on Linux; Postman feature parity for real-world ERP collections; CLI and MCP server.
 
 ## Works (verified)
 
@@ -63,7 +63,20 @@ screenshots (and, for storage, by inspecting the files written).
 | Credential-like variables (`password`, `token`, …) with a value are marked secret on import; sensitive form fields (`password=` in urlencoded bodies) go to the credential store | tests + files checked |
 | Export of a folder as a collection (inherited auth carried over), option to leave out saved examples, "Export all…" (every collection and environment into a folder, never replacing files) | tests + UI (folder export checked: 26 requests, OAuth 2.0 kept, password empty) |
 
-Test suite: 105 tests (`cargo test --workspace`), clippy clean.
+### Command line and MCP server (`oxide`)
+
+| Feature | Verified by |
+|---|---|
+| CLI: collections, requests, show, envs, run (with overrides), send, curl, history, import, export | run against the local test server with GNOME Keyring: OAuth 2.0 password grant with the password from the keyring, Authorization shown as ‹redacted›, `--fail` exit 22, production POST refused |
+| MCP over stdio: tools list, send_request, get_request, list_environments, errors | integration tests + official MCP Inspector 2.19 (CLI mode) |
+| MCP over Streamable HTTP: Bearer and path token, wrong token 401, notifications 202, foreign origin 403, GET 405 | integration tests + MCP Inspector |
+| Secrets never returned to agents (request, environments, echoed response, errors); credentials only to known hosts; production writes refused; no file attachments | integration tests (synthetic secrets searched in every output) |
+| save_request with `--allow-edits` | integration test |
+
+Not verified with ChatGPT or Claude Desktop themselves (no account in the test environment);
+the protocol was checked with the MCP Inspector.
+
+Test suite: 117 tests (`cargo test --workspace`), clippy clean.
 
 ## Implemented but not fully tested
 
@@ -109,7 +122,8 @@ directory from a Git checkout. OAuth 2.0 authorization-code and implicit grants
 - UI: GPUI via `gpui-kit` 1.0 (ADR-001 in ARCHITECTURE.md); requires Rust 1.98+ (pinned 1.100).
 - HTTP: reqwest 0.13 + rustls (aws-lc-rs) + `rustls-platform-verifier` (OS trust store).
 - Storage: TOML files (`toml` 1.x), SQLite (`rusqlite`, bundled) for history, `keyring` 4 for secrets.
-- Four crates: core, http, storage, app.
+- Five crates: core, http, storage, app, cli. The MCP server is written directly on
+  JSON-RPC (stdio, axum for Streamable HTTP), without an SDK.
 
 ## Run
 
@@ -124,6 +138,7 @@ Local test server: `cargo run --release -p oxide-http --example test_server` (po
 
 ## Next concrete step
 
-Verify on macOS (Apple Silicon) and Windows. Then: CLI and MCP server (Phase 4,
-so that Claude, ChatGPT and other agents can use collections without seeing
-secrets), OAuth 2.0 authorization code with PKCE, global search.
+Verify on macOS (Apple Silicon) and Windows. Then: try the MCP server with Claude
+Desktop and ChatGPT, let the app reload collections changed on disk (after
+`save_request`), OAuth 2.0 authorization code with PKCE, global search, collection
+runner with assertions.

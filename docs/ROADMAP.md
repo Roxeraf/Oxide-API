@@ -32,8 +32,10 @@ expiry), DNS/port probes (clearly labelled as probes), proxy diagnostics, custom
 client certificates / mTLS, response diff, JSONPath/JMESPath, lazy formatting for
 very large responses (no full pretty copy in memory).
 
-## Phase 4 – Automation
-CLI (`clap`) on `oxide-core`/`oxide-http`, collection runner, assertions, CI output,
-MCP server with secret isolation and confirmation for writes against production environments
-(stdio for local agents such as Claude Desktop / Claude Code; Streamable HTTP for remote
-connectors such as ChatGPT).
+## Phase 4 – Automation (in progress)
+- ✅ CLI `oxide` (`clap`) on `oxide-core`/`oxide-http`/`oxide-storage`
+- ✅ MCP server with secret isolation, host pinning for credentials and refusal of writes against
+  production (stdio for Claude Desktop / Claude Code; Streamable HTTP for ChatGPT and other remote connectors)
+
+Open: collection runner, assertions, CI output (JUnit), interactive confirmation (MCP elicitation)
+instead of refusal, the app reloading collections changed on disk.
