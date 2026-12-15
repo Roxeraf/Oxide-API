@@ -18,9 +18,11 @@ Done (see CURRENT-STATE for how each was verified):
 - ✅ Export collections and environments in Postman format (credentials left empty and reported); the native format is the collection folder itself
 - ✅ Response search (editor and large-response viewer), JSON tree view, XML formatting (quick-xml)
 - ✅ Path variables (`:id`)
+- ✅ Postman parity for real collections: collection/folder auth with inheritance, OAuth 2.0 (password, client credentials),
+  documentation, saved example responses, file and multipart file bodies, drag & drop import, folder export, "Export all"
 
 Open:
-1. Multipart file fields
+1. OAuth 2.0 authorization code (PKCE, browser login)
 2. Global search across collections and history; open a collection directory from a Git checkout
 3. Verify on macOS (Apple Silicon) and Windows
 
@@ -32,4 +34,6 @@ very large responses (no full pretty copy in memory).
 
 ## Phase 4 – Automation
 CLI (`clap`) on `oxide-core`/`oxide-http`, collection runner, assertions, CI output,
-MCP server with secret isolation and confirmation for writes against production environments.
+MCP server with secret isolation and confirmation for writes against production environments
+(stdio for local agents such as Claude Desktop / Claude Code; Streamable HTTP for remote
+connectors such as ChatGPT).

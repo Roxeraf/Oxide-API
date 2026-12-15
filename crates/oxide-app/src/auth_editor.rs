@@ -371,10 +371,9 @@ impl AuthEditor {
                 "No token yet. It is fetched automatically when a request is sent.".to_string(),
                 muted,
             ),
-            Ok(TokenStatus::Valid(Some(d))) => (
-                format!("Token valid for {}.", oxide_core::format::human_duration(d)),
-                theme.success,
-            ),
+            Ok(TokenStatus::Valid(Some(d))) => {
+                (format!("Token valid for {}.", remaining(d)), theme.success)
+            }
             Ok(TokenStatus::Valid(None)) => {
                 ("Token present (no expiry given).".into(), theme.success)
             }
@@ -573,5 +572,29 @@ impl Render for AuthEditor {
                      OAuth 2.0 tokens are kept in memory only.",
                 ))
             })
+    }
+}
+
+/// "45 s", "12 min", "3 h 5 min".
+fn remaining(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..120 => format!("{s} s"),
+        120..7200 => format!("{} min", s / 60),
+        _ => format!("{} h {} min", s / 3600, s % 3600 / 60),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remaining;
+    use core::prelude::v1::test;
+    use std::time::Duration;
+
+    #[test]
+    fn remaining_is_readable() {
+        assert_eq!(remaining(Duration::from_millis(118_030)), "118 s");
+        assert_eq!(remaining(Duration::from_secs(3599)), "59 min");
+        assert_eq!(remaining(Duration::from_secs(3 * 3600 + 300)), "3 h 5 min");
     }
 }

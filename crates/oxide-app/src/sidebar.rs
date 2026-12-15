@@ -272,16 +272,6 @@ pub fn render(ws: &mut Workspace, _window: &mut Window, cx: &mut Context<Workspa
                         cx.listener(|this, _, window, cx| crate::dialogs::import(this, window, cx)),
                     ),
             )
-            .child(
-                Button::new("export-all")
-                    .ghost()
-                    .xsmall()
-                    .label("Export…")
-                    .tooltip("Export all collections and environments to a folder, in Postman format")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| crate::dialogs::export_all(this, window, cx)),
-                    ),
-            )
         })
         .when(
             mode == SidebarMode::History && !ws.history_items.is_empty(),

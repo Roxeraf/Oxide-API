@@ -1,6 +1,6 @@
 # Current state
 
-Last updated: 2026-12-15 · Phase 0 and 1 complete, Phase 2 largely done on Linux.
+Last updated: 2026-12-15 · Phase 0 and 1 complete, Phase 2 largely done on Linux; Postman feature parity for real-world ERP collections.
 
 ## Works (verified)
 
@@ -51,8 +51,19 @@ screenshots (and, for storage, by inspecting the files written).
 | cURL import (paste) and copy as cURL | tests + UI |
 | Export collection (context menu) and environment (environment editor) in Postman format; credentials left empty and listed in an export report; asks before replacing a file | tests (incl. export → import round trip) + UI (exported, re-imported, files identical except ids) |
 | Postman request settings `strictSSL`, `followRedirects`, `maxRedirects` imported and exported; disabled query parameters kept as disabled | tests |
+| Three real Postman exports (156 / 104 / 83 requests, 571 saved responses, 4–10 MB each) import completely; export → re-import is identical apart from credentials; import 6–20 ms; loading all of them at startup ~66 ms | `postman_report` and `load_bench` examples + UI |
+| Drag & drop import: drop one or more Postman files (or a folder of them) anywhere on the window; overlay while dragging; one report for all files, files that are not Postman exports are listed | UI (real XDND drops under Xvfb: import, rejected file, drag leaving without a drop) |
+| Collection and folder auth, "Inherit" on folders and requests (Postman's default); the request's Auth tab says where its auth comes from | unit tests + storage tests + UI |
+| Collection / folder settings dialog (right-click → Settings): auth and Markdown documentation | UI (collection) |
+| OAuth 2.0, password and client-credentials grants: token fetched on the first send, cached in memory per settings, refreshed with the refresh token or fetched again when expired, one retry after a 401; client auth as Basic header or in the body; token in the header (custom prefix) or query; extra token parameters (`audience`, `resource`, …) kept; "Get new token" / "Clear token" with remaining lifetime; token errors explained (`invalid_grant`, …) | engine tests against a local token server + UI (token fetched, inherited by a request, 200 from a protected endpoint) |
+| OAuth 2.0 credentials (client secret, password) only in the credential store, never in files or exports | unit + storage tests |
+| Documentation (Markdown) on collections, folders and requests: imported, exported, Docs tab with preview and editor | tests + UI (preview) |
+| Saved example responses: imported (credentials in them removed and reported), listed in the Examples tab, shown in the response panel without sending, "Save as example" from a live response, exported; stored next to the request (`*.examples.toml`) | tests + UI |
+| File body (binary) and multipart file fields: read when sent (512 MB limit), file name and content type set, missing files explained before anything is sent; Postman's Windows paths (`/C:/…`) handled | engine tests; UI not exercised |
+| Credential-like variables (`password`, `token`, …) with a value are marked secret on import; sensitive form fields (`password=` in urlencoded bodies) go to the credential store | tests + files checked |
+| Export of a folder as a collection (inherited auth carried over), option to leave out saved examples, "Export all…" (every collection and environment into a folder, never replacing files) | tests + UI (folder export checked: 26 requests, OAuth 2.0 kept, password empty) |
 
-Test suite: 86 tests (`cargo test --workspace`), clippy clean.
+Test suite: 105 tests (`cargo test --workspace`), clippy clean.
 
 ## Implemented but not fully tested
 
@@ -63,12 +74,16 @@ Test suite: 86 tests (`cargo test --workspace`), clippy clean.
 - Classification of expired / not-yet-valid / hostname-mismatch / revoked
   certificates and resets: code paths exist, no test server for them yet
 - XML highlighting uses the HTML grammar (no XML grammar is bundled)
-- Multipart body: text fields only; file fields from Postman are reported and dropped
+- File bodies and multipart file fields in the UI (choosing a file, sending it); covered by engine tests only
+- Folder settings dialog and editing documentation (the collection dialog and the preview were exercised)
+- "Export all…" (uses the native folder picker)
+- Drag & drop on Wayland, macOS and Windows (GPUI supports it; only X11 was exercised)
 
 ## Missing (rest of Phase 2 and later)
 
-Multipart file fields, global search across collections, settings screen,
-opening a collection directory from a Git checkout, OAuth 2.0.
+Global search across collections, settings screen, opening a collection
+directory from a Git checkout. OAuth 2.0 authorization-code and implicit grants
+(browser login), pre-request and test scripts (never run, by design; see PRODUCT.md).
 
 ## Known limitations
 
@@ -109,5 +124,6 @@ Local test server: `cargo run --release -p oxide-http --example test_server` (po
 
 ## Next concrete step
 
-Verify on macOS (Apple Silicon) and Windows. Then: multipart file fields,
-global search across collections and history.
+Verify on macOS (Apple Silicon) and Windows. Then: CLI and MCP server (Phase 4,
+so that Claude, ChatGPT and other agents can use collections without seeing
+secrets), OAuth 2.0 authorization code with PKCE, global search.

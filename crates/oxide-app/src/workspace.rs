@@ -895,6 +895,18 @@ impl Workspace {
                     })),
             )
             .child(
+                Button::new("export-all")
+                    .ghost()
+                    .xsmall()
+                    .label("Export all…")
+                    .tooltip(
+                        "Export every collection and environment to a folder, in Postman format",
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        crate::dialogs::export_all(this, window, cx)
+                    })),
+            )
+            .child(
                 Button::new("layout")
                     .ghost()
                     .xsmall()
@@ -1105,7 +1117,6 @@ impl Render for Workspace {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .when(self.file_drag, |el| el.child(drop_overlay(cx)))
             .child(self.render_toolbar(cx))
             .child(
                 div().flex_1().min_h_0().child(
@@ -1119,5 +1130,7 @@ impl Render for Workspace {
                         .child(resizable_panel().child(main)),
                 ),
             )
+            // Last, so it is painted above everything else.
+            .when(self.file_drag, |el| el.child(drop_overlay(cx)))
     }
 }

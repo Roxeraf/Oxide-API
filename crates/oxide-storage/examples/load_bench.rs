@@ -4,6 +4,9 @@
 //! ```bash
 //! cargo run --release -p oxide-storage --example load_bench -- a.postman_collection.json ...
 //! ```
+//!
+//! With `OXIDE_BENCH_KEEP=<dir>` the files are written there and kept (a data
+//! directory for `OXIDE_DATA_DIR`). Secrets are not kept.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -11,7 +14,10 @@ use std::time::Instant;
 use oxide_storage::{FileStore, MemoryStore};
 
 fn main() {
-    let dir = std::env::temp_dir().join(format!("oxide-load-bench-{}", std::process::id()));
+    let keep = std::env::var_os("OXIDE_BENCH_KEEP").map(std::path::PathBuf::from);
+    let dir = keep.clone().unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("oxide-load-bench-{}", std::process::id()))
+    });
     let store = FileStore::new(&dir, Arc::new(MemoryStore::default()));
     let mut bytes = 0;
     for path in std::env::args().skip(1) {
@@ -39,7 +45,9 @@ fn main() {
     }
     let disk: u64 = walk(&dir.join("collections"));
     println!("on disk: {} MB", disk / 1_000_000);
-    let _ = std::fs::remove_dir_all(&dir);
+    if keep.is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn walk(p: &std::path::Path) -> u64 {

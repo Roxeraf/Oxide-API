@@ -11,17 +11,85 @@
 //!   GET  /bytes/{n}            n bytes of text
 //!   GET  /redirect/{n}         n redirects, then /json
 //!   GET  /xml                  small XML document
+//!   POST /oauth/token          OAuth 2.0 token endpoint (form): grant_type=password
+//!                              with demo / demo-pass, or client_credentials with
+//!                              demo-client / demo-secret; tokens live 120 s
+//!   GET  /protected            JSON with a valid `Authorization: Bearer` token, else 401
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::{
-    Router,
+    Form, Json, Router,
     body::Bytes,
-    extract::Path,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
-    response::Redirect,
-    routing::{any, get},
+    response::{IntoResponse, Redirect, Response},
+    routing::{any, get, post},
 };
+
+/// Issued tokens and when they expire.
+type Tokens = Arc<Mutex<HashMap<String, Instant>>>;
+
+const TOKEN_LIFETIME: Duration = Duration::from_secs(120);
+
+async fn token(State(tokens): State<Tokens>, Form(f): Form<HashMap<String, String>>) -> Response {
+    let get = |k: &str| f.get(k).map(String::as_str).unwrap_or("");
+    let ok = match get("grant_type") {
+        "password" => get("username") == "demo" && get("password") == "demo-pass",
+        "client_credentials" => {
+            get("client_id") == "demo-client" && get("client_secret") == "demo-secret"
+        }
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "unsupported_grant_type"})),
+            )
+                .into_response();
+        }
+    };
+    if !ok {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "invalid_grant", "error_description": "wrong credentials"})),
+        )
+            .into_response();
+    }
+    let mut map = tokens.lock().unwrap();
+    let value = format!("demo-token-{}", map.len() + 1);
+    map.insert(value.clone(), Instant::now() + TOKEN_LIFETIME);
+    Json(serde_json::json!({
+        "access_token": value,
+        "token_type": "Bearer",
+        "expires_in": TOKEN_LIFETIME.as_secs(),
+    }))
+    .into_response()
+}
+
+async fn protected(State(tokens): State<Tokens>, headers: HeaderMap) -> Response {
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let valid = presented.is_some_and(|t| {
+        tokens
+            .lock()
+            .unwrap()
+            .get(t)
+            .is_some_and(|until| Instant::now() < *until)
+    });
+    if valid {
+        Json(serde_json::json!({"orders": [{"id": 1042, "status": "shipped"}]})).into_response()
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            Json(serde_json::json!({"error": "invalid_token"})),
+        )
+            .into_response()
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -74,6 +142,13 @@ async fn main() {
         .route("/xml", get(|| async {
             ([(header::CONTENT_TYPE, "application/xml")], "<?xml version=\"1.0\" encoding=\"UTF-8\"?><order id=\"1042\"><status>shipped</status><customer><name>Ada Lovelace</name><email>ada@example.com</email></customer><items><item sku=\"OX-1\" qty=\"2\"/><item sku=\"OX-7\" qty=\"1\"/></items><note><![CDATA[Leave at <door>]]></note><total currency=\"EUR\">129.90</total></order>")
         }));
+    let tokens: Tokens = Arc::default();
+    let app = app.merge(
+        Router::new()
+            .route("/oauth/token", post(token))
+            .route("/protected", get(protected))
+            .with_state(tokens),
+    );
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .unwrap();

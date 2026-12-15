@@ -14,7 +14,9 @@ responses, understand *why* a request failed) and aims to do it exceptionally we
 
 - Native desktop window (GPUI), light and dark theme, side-by-side or stacked layout
 - GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and custom methods
-- Query and path parameters (`/orders/:id`), headers, JSON/XML/Text/Form body, Bearer/Basic/API key auth, timeout, redirects, TLS verification toggle
+- Query and path parameters (`/orders/:id`), headers, JSON/XML/Text/Form/multipart/file body, timeout, redirects, TLS verification toggle
+- Auth: Bearer, Basic, API key and OAuth 2.0 (password and client credentials, token cached and refreshed),
+  set on the collection or a folder and inherited by requests, like in Postman
 - Real HTTP via reqwest + rustls with the OS trust store
 - Response status, time, size, headers, measured phase timings, redirect chain
 - Pretty JSON and XML with syntax highlighting, JSON tree view (copy value or JSONPath), search in the body;
@@ -24,8 +26,9 @@ responses, understand *why* a request failed) and aims to do it exceptionally we
 - Request tabs; collections and folders saved as plain TOML files (one file per request, Git-friendly)
 - Environments and collection variables (`{{base_url}}`); secrets only in the OS credential store, never in files
 - History (SQLite) with retention limits; secrets stripped before storing
-- Import Postman collections (v2.0/v2.1) and environments with a report of what was not imported
-  (scripts are never imported or run); export to Postman format without credentials; cURL import and copy as cURL
+- Import Postman collections (v2.0/v2.1) and environments by drag & drop or dialog, with a report of what was not
+  imported (scripts are never imported or run); documentation and saved example responses come along
+- Export collections, folders or everything to Postman format without credentials; cURL import and copy as cURL
 
 ## Run
 
@@ -37,7 +40,8 @@ and a Vulkan driver.
 cargo run --release -p oxide-app
 ```
 
-A local server for trying things out (JSON, slow, large, redirect and status endpoints):
+A local server for trying things out (JSON, slow, large, redirect and status endpoints, and an
+OAuth 2.0 token endpoint: `POST /oauth/token` with `demo` / `demo-pass`, protected `GET /protected`):
 
 ```bash
 cargo run --release -p oxide-http --example test_server
