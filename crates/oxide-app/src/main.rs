@@ -7,6 +7,7 @@
 extern crate gpui_kit as gpui;
 
 mod dialogs;
+mod json_tree_view;
 mod large_text;
 mod request_panel;
 mod request_tab;

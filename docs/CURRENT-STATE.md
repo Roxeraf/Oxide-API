@@ -22,6 +22,7 @@ screenshots (and, for storage, by inspecting the files written).
 | Pretty XML (tags, attributes, text and entities copied verbatim; DTDs never interpreted), highlighted | unit tests + UI |
 | Search in responses up to 2 MB / 40k lines (Ctrl+F in the body: match count, next/previous, highlights) | UI |
 | Search in large responses (virtualized viewer): find bar, case toggle, Enter / Shift+Enter, match highlight, jumps to the line; first 100 000 matches kept | unit test + UI (96 MB JSON, 25 M lines) |
+| JSON tree view up to 16 MB (Pretty / Raw / Tree): built on a background thread, virtualized rows, expand/collapse, empty `{}`/`[]` shown inline; context menu copies the value or the JSONPath (`$.items[0].sku`), expand/collapse all for subtrees up to 20 000 values | unit tests + UI (clipboard read back; 15.8 MB / 1.65 M values; Tree disabled at 17.9 MB) |
 | 96 MB JSON response displayed, UI responsive | UI + measurement |
 | Cancel (Esc or button), prompt abort | test + UI |
 | Total timeout with phase attribution; redirects (307 keeps body, 303 → GET, loop limit, credentials dropped cross-origin); body size limit | tests |
@@ -49,11 +50,11 @@ screenshots (and, for storage, by inspecting the files written).
 | Export collection (context menu) and environment (environment editor) in Postman format; credentials left empty and listed in an export report; asks before replacing a file | tests (incl. export → import round trip) + UI (exported, re-imported, files identical except ids) |
 | Postman request settings `strictSSL`, `followRedirects`, `maxRedirects` imported and exported; disabled query parameters kept as disabled | tests |
 
-Test suite: 75 tests (`cargo test --workspace`), clippy clean.
+Test suite: 82 tests (`cargo test --workspace`), clippy clean.
 
 ## Implemented but not fully tested
 
-- Copy response / copy as cURL (clipboard content not read back headlessly)
+- Copy response / copy as cURL (clipboard content not read back; the JSON tree copy actions were)
 - Save response and "Browse…" in the import/export dialogs (native file dialogs not exercised headlessly)
 - "Reveal in file manager"
 - Closing the window with the title-bar button asks like Ctrl+Q (no window manager in the headless session)
@@ -64,8 +65,7 @@ Test suite: 75 tests (`cargo test --workspace`), clippy clean.
 
 ## Missing (rest of Phase 2 and later)
 
-JSON tree view,
-multipart file fields, path variables (`:id`), global search across collections, settings screen,
+Multipart file fields, path variables (`:id`), global search across collections, settings screen,
 opening a collection directory from a Git checkout, OAuth 2.0.
 
 ## Known limitations
@@ -107,5 +107,5 @@ Local test server: `cargo run --release -p oxide-http --example test_server` (po
 
 ## Next concrete step
 
-Verify on macOS (Apple Silicon) and Windows. Then: response search, JSON tree,
-XML formatting.
+Verify on macOS (Apple Silicon) and Windows. Then: multipart file fields and
+path variables (`:id`).

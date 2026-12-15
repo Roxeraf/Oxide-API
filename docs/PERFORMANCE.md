@@ -84,11 +84,20 @@ Scrolling the 25 M-line view with the mouse wheel stayed fluid (visual check onl
 
 ### Response processing (`cargo run --release -p oxide-core --example bench_format`, best of 3–5)
 
-| Input | validate | pretty | index (pretty) | 10k random line lookups | pretty size | lines |
-|---|---|---|---|---|---|---|
-| 1 MB | 0.9 ms (1130 MB/s) | 4.0 ms (253 MB/s) | 0.6 ms | 1.42 ms | 1.6 MB | 104 927 |
-| 10 MB | 9.9 ms (1008 MB/s) | 41.9 ms (239 MB/s) | 6.6 ms | 2.08 ms | 15.8 MB | 1 028 672 |
-| 100 MB | 110.8 ms (903 MB/s) | 457.6 ms (219 MB/s) | 90.9 ms | 5.30 ms | 156.4 MB | 10 089 302 |
+Run on 2026-12-15 (the VM was slower that day than in the earlier runs: validate
+at 1 MB took 1.6 ms against 0.9 ms before, so compare only within one table):
+
+| Input | validate | pretty | index (pretty) | 10k random line lookups | pretty size | lines | tree build | tree nodes | tree index |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 MB | 1.6 ms (607 MB/s) | 5.8 ms (173 MB/s) | 1.0 ms | 2.51 ms | 1.6 MB | 104 927 | 3.5 ms | 83 941 | 2.9 MB |
+| 10 MB | 15.1 ms (664 MB/s) | 76.4 ms (131 MB/s) | 9.7 ms | 3.83 ms | 15.8 MB | 1 028 672 | 27.9 ms | 822 937 | 28.3 MB |
+| 100 MB | 127.9 ms (782 MB/s) | 637.8 ms (157 MB/s) | 96.6 ms | 6.90 ms | 156.4 MB | 10 089 302 | 240.1 ms | 8 071 441 | 277.1 MB |
+
+The JSON tree index costs 36 bytes per value (about 2.8× the JSON size for this
+sample). That is why the tree view is offered only up to 16 MB of JSON. In the app
+(dev build, workspace crates unoptimized) the 15.8 MB `/json-large/150000` response
+gave 1.65 M nodes in 310 ms on a background thread, and RSS rose by about 60 MB
+while the tree was shown; it is freed with the next response.
 
 ### Request overhead (`cargo run --release -p oxide-http --example bench_requests`)
 
@@ -121,7 +130,7 @@ The UI stays responsive while searching; typing is debounced by 150 ms.
 ## Not yet measured
 
 Loading and filtering large collections (thousands of requests), history with
-1000 entries, JSON tree rendering,
+1000 entries,
 true cold start, macOS/Windows, real GPUs, memory with many open tabs.
 
 ## Size levers (not yet applied)

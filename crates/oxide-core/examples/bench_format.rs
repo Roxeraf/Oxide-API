@@ -1,5 +1,5 @@
-//! Response-processing benchmark: JSON validation, pretty printing and line
-//! indexing at 1, 10 and 100 MB.
+//! Response-processing benchmark: JSON validation, pretty printing, line
+//! indexing and JSON tree building at 1, 10 and 100 MB.
 //!
 //! cargo run --release -p oxide-core --example bench_format
 
@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oxide_core::format::{pretty_json, validate_json};
+use oxide_core::json_tree::{JsonNode, JsonTree};
 use oxide_core::text_index::IndexedText;
 
 fn sample_json(target_bytes: usize) -> Vec<u8> {
@@ -47,9 +48,9 @@ fn mb_per_s(bytes: usize, d: Duration) -> f64 {
 
 fn main() {
     println!(
-        "| Input | validate | pretty | index (pretty) | 10k random line lookups | pretty size | lines |"
+        "| Input | validate | pretty | index (pretty) | 10k random line lookups | pretty size | lines | tree build | tree nodes | tree index |"
     );
-    println!("|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|---|");
     for mb in [1usize, 10, 100] {
         let runs = if mb == 100 { 3 } else { 5 };
         let json = sample_json(mb * 1024 * 1024);
@@ -71,8 +72,12 @@ fn main() {
             total
         });
         assert!(total > 0);
+        let text: Arc<str> = std::str::from_utf8(&json).expect("utf-8").into();
+        let (t_tree, tree) = best_of(runs, || JsonTree::parse(text.clone()));
+        let tree = tree.expect("sample must parse");
+        let tree_mb = (tree.len() * std::mem::size_of::<JsonNode>()) as f64 / 1_048_576.0;
         println!(
-            "| {mb} MB | {:.1} ms ({:.0} MB/s) | {:.1} ms ({:.0} MB/s) | {:.1} ms | {:.2} ms | {:.1} MB | {} |",
+            "| {mb} MB | {:.1} ms ({:.0} MB/s) | {:.1} ms ({:.0} MB/s) | {:.1} ms | {:.2} ms | {:.1} MB | {} | {:.1} ms | {} | {:.1} MB |",
             t_validate.as_secs_f64() * 1e3,
             mb_per_s(json.len(), t_validate),
             t_pretty.as_secs_f64() * 1e3,
@@ -80,7 +85,10 @@ fn main() {
             t_index.as_secs_f64() * 1e3,
             t_lookup.as_secs_f64() * 1e3,
             pretty.len() as f64 / 1_048_576.0,
-            lines
+            lines,
+            t_tree.as_secs_f64() * 1e3,
+            tree.len(),
+            tree_mb
         );
     }
 }

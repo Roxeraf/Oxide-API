@@ -11,10 +11,10 @@ future CLI / MCP server reuse core, http and storage
 
 | Crate | Responsibility | Depends on UI? |
 |---|---|---|
-| `oxide-core` | Request model (`RequestSpec`), `{{variable}}` substitution with secret tracking, request resolution/validation, response formatting (JSON pretty printer, content detection), sparse line index, collection/environment model, variable layering, secret slots, cURL import/export, Postman v2.0/v2.1 import with a report of what was not imported | no, and no I/O |
+| `oxide-core` | Request model (`RequestSpec`), `{{variable}}` substitution with secret tracking, request resolution/validation, response formatting (JSON and XML pretty printers, content detection), sparse line index with search, compact JSON tree index (`json_tree`: one 36-byte node per value, offsets into the response text, JSONPath for a node), collection/environment model, variable layering, secret slots, cURL import/export, Postman v2.0/v2.1 import and export with a report of what was not converted | no, and no I/O |
 | `oxide-http` | `HttpEngine`: executes resolved requests on tokio with cancellation, total timeout, manual redirect handling, body size limit, phase measurement and failure classification | no |
 | `oxide-storage` | TOML collection and environment files, OS credential store (`keyring`), SQLite history, `settings.toml` | no |
-| `oxide-app` | GPUI desktop app: workspace with request tabs, sidebar (collections tree, history), dialogs (save, move, environments, import), request editor, response viewer, virtualized large-text viewer | yes |
+| `oxide-app` | GPUI desktop app: workspace with request tabs, sidebar (collections tree, history), dialogs (save, move, environments, import, export), request editor, response viewer, virtualized large-text viewer with search, virtualized JSON tree | yes |
 
 No crate exists for hypothetical needs.
 
@@ -155,7 +155,9 @@ sparse line index (every 32nd line start; 10 M lines ≈ 1.3 MB of index).
 - `RequestTab` = request editor + response panel + in-flight state; it emits
   `TabEvent`s (submit, changed, finished) and knows its origin (collection/request id).
 - Sidebar rows are a flat list built from the tree (`uniform_list`), so large
-  collections and history stay cheap to render.
+  collections and history stay cheap to render. The JSON tree view works the same
+  way: only expanded nodes become rows, and each value is read from the response
+  text on demand.
 - gpui-component gotcha: a multi-line editor inside a dialog does not repaint the
   dialog on its own; the form view observes the editor and calls `cx.notify()`.
 

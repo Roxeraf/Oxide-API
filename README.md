@@ -17,7 +17,8 @@ responses, understand *why* a request failed) and aims to do it exceptionally we
 - Headers, JSON/XML/Text/Form body, Bearer/Basic/API key auth, timeout, redirects, TLS verification toggle
 - Real HTTP via reqwest + rustls with the OS trust store
 - Response status, time, size, headers, measured phase timings, redirect chain
-- Pretty JSON with syntax highlighting; 100 MB responses without blocking the UI
+- Pretty JSON and XML with syntax highlighting, JSON tree view (copy value or JSONPath), search in the body;
+  100 MB responses without blocking the UI
 - Cancel running requests (Esc); copy and save responses
 - Failure diagnosis: which phase failed (DNS, TCP, TLS, …), why, and what to check
 - Request tabs; collections and folders saved as plain TOML files (one file per request, Git-friendly)

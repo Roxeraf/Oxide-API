@@ -5,6 +5,7 @@
 pub mod collection;
 pub mod curl;
 pub mod format;
+pub mod json_tree;
 pub mod model;
 pub mod postman;
 pub mod resolve;

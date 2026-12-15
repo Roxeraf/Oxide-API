@@ -18,8 +18,10 @@ use gpui_kit::*;
 use oxide_core::format::{self, BodyKind};
 use oxide_http::{HttpError, HttpResponse, Phase};
 
+use crate::json_tree_view::JsonTreeView;
 use crate::large_text::LargeTextView;
 use crate::style::{self, MONO};
+use oxide_core::json_tree::JsonTree;
 use oxide_core::text_index::IndexedText;
 
 /// Above either limit the virtualized viewer is used instead of the editor.
@@ -154,7 +156,21 @@ struct Done {
     show_pretty: bool,
     tab: ResponseTab,
     large_view: Option<Entity<LargeTextView>>,
+    /// The tree view is shown instead of the text.
+    show_tree: bool,
+    tree: TreeState,
 }
+
+/// The JSON tree is built on first use, off the UI thread.
+enum TreeState {
+    NotBuilt,
+    Building,
+    Ready(Entity<JsonTreeView>),
+    Failed(String),
+}
+
+/// Larger documents are not offered as a tree (the index costs ~40 bytes per value).
+const TREE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 enum State {
     Empty,
@@ -223,6 +239,8 @@ impl ResponsePanel {
                     show_pretty,
                     tab: ResponseTab::Body,
                     large_view: None,
+                    show_tree: false,
+                    tree: TreeState::NotBuilt,
                 };
                 self.load_body(&mut done, window, cx);
                 self.state = State::Done(Box::new(done));
@@ -265,6 +283,51 @@ impl ResponsePanel {
             }
             (None, None) => self.editor.update(cx, |e, cx| e.set_value("", window, cx)),
         }
+    }
+
+    /// Switches to the tree view, building the tree index on first use.
+    fn show_tree(&mut self, cx: &mut Context<Self>) {
+        let State::Done(d) = &mut self.state else {
+            return;
+        };
+        if d.body.kind != BodyKind::Json || d.body.pretty.is_none() || d.body.size > TREE_MAX_BYTES
+        {
+            return;
+        }
+        d.show_tree = true;
+        if matches!(d.tree, TreeState::NotBuilt) {
+            d.tree = TreeState::Building;
+            let Some(raw) = d.body.raw.clone() else {
+                return;
+            };
+            let task = cx.background_spawn(async move {
+                let started = Instant::now();
+                let tree = JsonTree::parse(raw);
+                if let Ok(t) = &tree {
+                    tracing::info!(
+                        nodes = t.len(),
+                        build_ms = started.elapsed().as_secs_f64() * 1e3,
+                        "json tree built"
+                    );
+                }
+                tree
+            });
+            cx.spawn(async move |this, cx| {
+                let tree = task.await;
+                this.update(cx, |this, cx| {
+                    if let State::Done(d) = &mut this.state {
+                        d.tree = match tree {
+                            Ok(t) => TreeState::Ready(cx.new(|_| JsonTreeView::new(Arc::new(t)))),
+                            Err(e) => TreeState::Failed(e),
+                        };
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+        cx.notify();
     }
 
     fn current_text(&self) -> Option<Arc<str>> {
@@ -411,6 +474,9 @@ impl ResponsePanel {
         let header_count = d.resp.headers.len();
         let has_pretty = d.body.pretty.is_some();
         let show_pretty = d.show_pretty;
+        let show_tree = d.show_tree;
+        let tree_possible = d.body.kind == BodyKind::Json && has_pretty;
+        let tree_allowed = tree_possible && d.body.size <= TREE_MAX_BYTES;
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
 
@@ -444,18 +510,29 @@ impl ResponsePanel {
                     TabBar::new("body-mode")
                         .segmented()
                         .xsmall()
-                        .selected_index(if show_pretty { 0 } else { 1 })
+                        .selected_index(match (show_tree, show_pretty) {
+                            (true, _) => 2,
+                            (false, true) => 0,
+                            (false, false) => 1,
+                        })
                         .child(Tab::new().label("Pretty").disabled(!has_pretty))
                         .child(Tab::new().label("Raw"))
+                        .when(tree_possible, |bar| {
+                            bar.child(Tab::new().label("Tree").disabled(!tree_allowed))
+                        })
                         .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                            if *ix == 2 {
+                                this.show_tree(cx);
+                                return;
+                            }
                             let pretty = *ix == 0;
                             let mut state = std::mem::replace(&mut this.state, State::Empty);
-                            if let State::Done(d) = &mut state
-                                && d.show_pretty != pretty
-                                && (!pretty || d.body.pretty.is_some())
-                            {
-                                d.show_pretty = pretty;
-                                this.load_body(d, window, cx);
+                            if let State::Done(d) = &mut state {
+                                d.show_tree = false;
+                                if d.show_pretty != pretty && (!pretty || d.body.pretty.is_some()) {
+                                    d.show_pretty = pretty;
+                                    this.load_body(d, window, cx);
+                                }
                             }
                             this.state = state;
                             cx.notify();
@@ -483,6 +560,22 @@ impl ResponsePanel {
                         .text_color(muted)
                         .child("Empty body")
                         .into_any_element()
+                } else if d.show_tree {
+                    match &d.tree {
+                        TreeState::Ready(view) => view.clone().into_any_element(),
+                        TreeState::Failed(e) => div()
+                            .p_4()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(format!("The tree could not be built: {e}"))
+                            .into_any_element(),
+                        _ => div()
+                            .p_4()
+                            .text_sm()
+                            .text_color(muted)
+                            .child("Building tree…")
+                            .into_any_element(),
+                    }
                 } else if let Some(large) = &d.large_view {
                     large.clone().into_any_element()
                 } else {
@@ -493,10 +586,13 @@ impl ResponsePanel {
                     .when_some(note, |el, n| {
                         el.child(div().px_3().py_1().text_xs().text_color(muted).child(n))
                     })
-                    .when(d.large_view.is_some(), |el| {
-                        el.child(div().px_3().py_1().text_xs().text_color(muted).child(
-                            "Large response: shown in the fast read-only viewer (no syntax highlighting).",
-                        ))
+                    .when(d.large_view.is_some() && !d.show_tree, |el| {
+                        let text = if d.body.kind == BodyKind::Json {
+                            "Large response: fast read-only viewer without highlighting. Tree view up to 16 MB."
+                        } else {
+                            "Large response: fast read-only viewer without highlighting."
+                        };
+                        el.child(div().px_3().py_1().text_xs().text_color(muted).child(text))
                     })
                     .child(div().flex_1().min_h_0().child(body))
                     .into_any_element()
