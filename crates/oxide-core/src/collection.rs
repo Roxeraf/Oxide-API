@@ -35,7 +35,7 @@ impl SavedRequest {
 }
 
 /// A saved response: what the API answered at some point, kept as documentation.
-/// Never contains secrets: sensitive header values are dropped when it is created.
+/// Known credential fields are redacted before examples are stored or exported.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Example {
     pub name: String,
@@ -54,6 +54,28 @@ pub struct Example {
 }
 
 impl Example {
+    /// Removes recognized credentials from this shareable snapshot.
+    pub fn redact_secrets(&mut self) -> usize {
+        use crate::resolve::is_sensitive_header_name;
+        use crate::secrets::{redact_example_json, take_secrets};
+
+        let mut count = self.headers.len();
+        self.headers
+            .retain(|header| !is_sensitive_header_name(&header.name));
+        count -= self.headers.len();
+        count += redact_example_json(&mut self.body);
+        if let Some(request) = &mut self.request {
+            count += take_secrets(request).len();
+            request.headers.retain(|header| {
+                !header.value.is_empty() || !is_sensitive_header_name(&header.name)
+            });
+            if let crate::Body::Json(body) | crate::Body::Text(body) = &mut request.body {
+                count += redact_example_json(body);
+            }
+        }
+        count
+    }
+
     /// The `Content-Type` header value, if any.
     pub fn content_type(&self) -> Option<&str> {
         self.headers
@@ -159,23 +181,31 @@ impl Collection {
         Some(r.spec.auth.or_inherited(&parent))
     }
 
-    /// Where the auth an inheriting request at `folder_path` gets comes from,
-    /// e.g. `collection "Shop"` or `folder "Orders"`.
-    pub fn inherited_auth_source(&self, folder_path: &[usize]) -> String {
-        let mut source = format!("collection \"{}\"", self.name);
+    /// The folder that provides auth to an inheriting request. An empty path
+    /// identifies the collection itself.
+    pub fn inherited_auth_source_path<'a>(&self, folder_path: &'a [usize]) -> &'a [usize] {
+        let mut source = &folder_path[..0];
         let mut items = &self.items;
-        for ix in folder_path {
-            match items.get(*ix) {
-                Some(Item::Folder(f)) => {
-                    if f.auth != Auth::Inherit {
-                        source = format!("folder \"{}\"", f.name);
+        for (depth, index) in folder_path.iter().enumerate() {
+            match items.get(*index) {
+                Some(Item::Folder(folder)) => {
+                    if folder.auth != Auth::Inherit {
+                        source = &folder_path[..=depth];
                     }
-                    items = &f.items;
+                    items = &folder.items;
                 }
                 _ => break,
             }
         }
         source
+    }
+
+    /// The display name of the collection or folder that provides inherited auth.
+    pub fn inherited_auth_source(&self, folder_path: &[usize]) -> String {
+        match self.item(self.inherited_auth_source_path(folder_path)) {
+            Some(Item::Folder(folder)) => format!("folder \"{}\"", folder.name),
+            _ => format!("collection \"{}\"", self.name),
+        }
     }
 
     /// Visits every request with its folder path.

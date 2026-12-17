@@ -62,11 +62,13 @@ pub enum ResolvedPart {
     Text {
         name: String,
         value: String,
+        content_type: String,
     },
     /// Read by the engine when sending.
     File {
         name: String,
         path: std::path::PathBuf,
+        content_type: String,
     },
 }
 
@@ -174,43 +176,64 @@ const PATH_VALUE: &AsciiSet = &CONTROLS
     .add(b'^')
     .add(b'|');
 
-/// Byte ranges of `:name` path variables (the range includes the `:`).
-///
-/// A path variable starts with `:` right after `/`, then a letter or `_`,
-/// then letters, digits, `_` or `-`. `{{...}}` references, the query and the
-/// fragment are not scanned, so `host:8080`, `http://` and `?t=12:30` are
-/// never taken for one.
+/// Byte ranges of Postman `:name` and OpenAPI `{name}` path variables.
 fn path_variable_spans(url: &str) -> Vec<(Range<usize>, &str)> {
-    let b = url.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'{' if b.get(i + 1) == Some(&b'{') => match url[i + 2..].find("}}") {
-                Some(end) => i += end + 4,
-                None => break,
-            },
-            b'?' | b'#' => break,
-            b':' if i > 0 && b[i - 1] == b'/' => {
-                let start = i;
-                let mut j = i + 1;
-                if j < b.len() && (b[j].is_ascii_alphabetic() || b[j] == b'_') {
-                    while j < b.len()
-                        && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-')
-                    {
-                        j += 1;
-                    }
-                    out.push((start..j, &url[start + 1..j]));
-                }
-                i = j.max(i + 1);
+    let path_end = query_start(url);
+    let prefix = &url[..path_end];
+    let authority = prefix
+        .find("://")
+        .filter(|index| !prefix[..*index].contains('/'));
+    let mut i = match authority {
+        Some(index) => {
+            let start = index + 3;
+            match prefix[start..].find('/') {
+                Some(offset) => start + offset + 1,
+                None => return Vec::new(),
             }
-            _ => i += 1,
         }
+        None => 0,
+    };
+    let bytes = prefix.as_bytes();
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        let marker = bytes[i];
+        if marker == b'{' && bytes.get(i + 1) == Some(&b'{') {
+            match prefix[i + 2..].find("}}") {
+                Some(end) => {
+                    i += end + 4;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let colon = marker == b':' && i > 0 && bytes[i - 1] == b'/';
+        let brace = marker == b'{';
+        if (colon || brace)
+            && bytes
+                .get(i + 1)
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
+            let start = i + 1;
+            let mut end = start + 1;
+            while bytes
+                .get(end)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-'))
+            {
+                end += 1;
+            }
+            if colon || bytes.get(end) == Some(&b'}') {
+                let next = if brace { end + 1 } else { end };
+                out.push((i..next, &prefix[start..end]));
+                i = next;
+                continue;
+            }
+        }
+        i += 1;
     }
     out
 }
 
-/// Names of the `:name` path variables in `url`, in order, without duplicates.
+/// Names of the path variables in `url`, in order, without duplicates.
 pub fn path_variable_names(url: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for (_, name) in path_variable_spans(url) {
@@ -221,7 +244,7 @@ pub fn path_variable_names(url: &str) -> Vec<String> {
     names
 }
 
-/// Replaces each `:name` with `value_of(name)`, inserted as returned; names
+/// Replaces each path placeholder with `value_of(name)`, inserted as returned; names
 /// for which it returns `None` are left as they are.
 pub fn replace_path_variables(
     url: &str,
@@ -275,6 +298,37 @@ impl Resolver<'_> {
 /// [`crate::collection::Collection::effective_auth`].
 pub fn resolve(spec: &RequestSpec, vars: &Variables) -> Result<ResolvedRequest, ResolveError> {
     resolve_with_token(spec, vars, None)
+}
+
+/// Resolves the URL editor and path/query fields for a safe UI preview.
+pub fn preview_url(
+    url: &str,
+    path_vars: &[KeyValue],
+    query: &[KeyValue],
+    vars: &Variables,
+) -> Result<String, ResolveError> {
+    let spec = RequestSpec {
+        path_vars: path_vars.to_vec(),
+        query: query.to_vec(),
+        ..RequestSpec::new(crate::Method::Get, url)
+    };
+    let resolved = resolve(&spec, vars)?;
+    if resolved.path_sensitive {
+        return Ok("Protected URL · secret variable in host or path".to_owned());
+    }
+    let mut url = resolved.url;
+    let _ = url.set_password(None);
+    let _ = url.set_username("");
+    if resolved.url_sensitive
+        || url
+            .query_pairs()
+            .any(|(name, _)| crate::secrets::is_sensitive_query_name(&name))
+    {
+        url.set_query(None);
+        url.set_fragment(None);
+        return Ok(format!("{url}?<redacted>"));
+    }
+    Ok(url.into())
 }
 
 /// Like [`resolve`], with the access token for OAuth 2.0 auth.
@@ -404,13 +458,19 @@ pub fn resolve_with_token(
                 .map(|f| {
                     let name = r.sub(&f.name).0;
                     let value = r.sub(&f.value).0;
+                    let content_type = r.sub(&f.content_type).0.trim().to_owned();
                     if f.file {
                         ResolvedPart::File {
                             name,
                             path: value.trim().into(),
+                            content_type,
                         }
                     } else {
-                        ResolvedPart::Text { name, value }
+                        ResolvedPart::Text {
+                            name,
+                            value,
+                            content_type,
+                        }
                     }
                 })
                 .collect(),
@@ -425,7 +485,7 @@ pub fn resolve_with_token(
             Some("binary body".to_string())
         }
         ResolvedBody::Multipart(parts) => parts.iter().find_map(|p| match p {
-            ResolvedPart::File { name, path } if path.as_os_str().is_empty() => {
+            ResolvedPart::File { name, path, .. } if path.as_os_str().is_empty() => {
                 Some(format!("form field \"{name}\""))
             }
             _ => None,
@@ -495,6 +555,8 @@ pub fn resolve_with_token(
 pub struct ResolvedOAuth2 {
     pub grant: OAuth2Grant,
     pub token_url: Url,
+    pub authorization_url: Option<Url>,
+    pub redirect_url: Option<Url>,
     pub client_id: String,
     pub client_secret: String,
     pub username: String,
@@ -514,6 +576,8 @@ impl ResolvedOAuth2 {
             &self.client_secret,
             &self.password,
             &self.extra_params,
+            &self.authorization_url,
+            &self.redirect_url,
             self.client_authentication,
         )
             .hash(&mut h);
@@ -535,6 +599,7 @@ impl ResolvedOAuth2 {
             match self.grant {
                 OAuth2Grant::ClientCredentials => "client_credentials",
                 OAuth2Grant::Password => "password",
+                OAuth2Grant::AuthorizationCodePkce => "authorization_code",
             }
             .to_string(),
         )];
@@ -590,6 +655,11 @@ pub fn resolve_oauth2(o: &OAuth2, vars: &Variables) -> Result<ResolvedOAuth2, Re
     };
     let token_url = r.sub(&o.token_url).0;
     let client_id = r.sub(&o.client_id).0;
+    let (authorization, redirect) = if o.grant == OAuth2Grant::AuthorizationCodePkce {
+        (r.sub(&o.authorization_url).0, r.sub(&o.redirect_url).0)
+    } else {
+        (String::new(), String::new())
+    };
     let client_secret = r.sub(&o.client_secret).0;
     let (username, password) = if o.grant == OAuth2Grant::Password {
         (r.sub(&o.username).0, r.sub(&o.password).0)
@@ -615,9 +685,49 @@ pub fn resolve_oauth2(o: &OAuth2, vars: &Variables) -> Result<ResolvedOAuth2, Re
             "the password grant needs a username".into(),
         ));
     }
+    let (authorization_url, redirect_url) = if o.grant == OAuth2Grant::AuthorizationCodePkce {
+        if client_id.trim().is_empty() {
+            return Err(ResolveError::OAuth2("Enter a client ID.".into()));
+        }
+        let auth = parse_url(&authorization)
+            .map_err(|_| ResolveError::OAuth2("Enter a valid authorization URL.".into()))?;
+        for url in [&auth, &token_url] {
+            let loopback = matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+                || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback());
+            if url.scheme() != "https" && !loopback {
+                return Err(ResolveError::OAuth2(
+                    "Browser login requires HTTPS endpoints.".into(),
+                ));
+            }
+        }
+        let fallback = "http://127.0.0.1:8789/oauth/callback";
+        let redirect = parse_url(if redirect.is_empty() {
+            fallback
+        } else {
+            &redirect
+        })
+        .map_err(|_| ResolveError::OAuth2("Enter a loopback redirect URL.".into()))?;
+        if redirect.scheme() != "http"
+            || redirect.host_str() != Some("127.0.0.1")
+            || redirect.port().is_none_or(|port| port == 0)
+            || redirect.query().is_some()
+            || redirect.fragment().is_some()
+            || !redirect.username().is_empty()
+            || redirect.password().is_some()
+        {
+            return Err(ResolveError::OAuth2(
+                "Use an http://127.0.0.1 callback with an explicit port and path.".into(),
+            ));
+        }
+        (Some(auth), Some(redirect))
+    } else {
+        (None, None)
+    };
     Ok(ResolvedOAuth2 {
         grant: o.grant,
         token_url,
+        authorization_url,
+        redirect_url,
         client_id,
         client_secret,
         username,
@@ -804,6 +914,46 @@ mod tests {
             path_variable_names("/{{unterminated/:id"),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn previews_both_path_styles_and_masks_secret_values() {
+        let vars = env();
+        let template = "{{base_url}}/orders/{id}/files/:name?literal={ignored}";
+        assert_eq!(path_variable_names(template), ["id", "name"]);
+        assert!(path_variable_names("https://{host}/").is_empty());
+
+        let url = preview_url(
+            "{{base_url}}/orders/{id}/files/:name",
+            &[
+                KeyValue::new("id", "A/B"),
+                KeyValue::new("name", "invoice 1"),
+            ],
+            &[KeyValue::new("format", "pdf")],
+            &vars,
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://api.example.com/orders/A%2FB/files/invoice%201?format=pdf"
+        );
+
+        let url = preview_url(
+            "{{base_url}}/orders/:id",
+            &[KeyValue::new("id", "{{token}}")],
+            &[],
+            &vars,
+        )
+        .unwrap();
+        assert_eq!(url, "Protected URL · secret variable in host or path");
+        let url = preview_url(
+            "{{base_url}}/orders?token=something-secret",
+            &[],
+            &[],
+            &vars,
+        )
+        .unwrap();
+        assert_eq!(url, "https://api.example.com/orders?<redacted>");
     }
 
     #[test]
@@ -1033,7 +1183,8 @@ mod tests {
             parts[1],
             ResolvedPart::File {
                 name: "image".into(),
-                path: "/data/b.png".into()
+                path: "/data/b.png".into(),
+                content_type: String::new()
             }
         );
         spec.body = Body::Binary(" ".into());

@@ -9,7 +9,8 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
     notification::Notification,
     resizable::{h_resizable, resizable_panel, v_resizable},
-    select::{Select, SelectEvent, SelectState},
+    select::{Select, SelectEvent, SelectItem, SelectState},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -25,11 +26,41 @@ use crate::{Services, style};
 
 const CUSTOM: &str = "Custom…";
 
-fn method_items() -> Vec<SharedString> {
+#[derive(Clone, IntoElement)]
+struct MethodChoice(SharedString);
+
+impl RenderOnce for MethodChoice {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        style::method_label(&self.0, cx)
+    }
+}
+
+impl SelectItem for MethodChoice {
+    type Value = SharedString;
+
+    fn title(&self) -> SharedString {
+        self.0.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.0
+    }
+
+    fn display_title(&self) -> Option<AnyElement> {
+        Some(self.clone().into_any_element())
+    }
+
+    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        style::method_label(&self.0, cx)
+    }
+}
+
+fn method_items() -> Vec<MethodChoice> {
     Method::STANDARD
         .iter()
-        .map(|m| SharedString::from(m.as_str().to_string()))
-        .chain([SharedString::from(CUSTOM)])
+        .map(Method::as_str)
+        .chain([CUSTOM])
+        .map(|name| MethodChoice(name.to_owned().into()))
         .collect()
 }
 
@@ -52,12 +83,15 @@ pub enum TabEvent {
         spec: Box<RequestSpec>,
         outcome: Outcome,
         origin: Option<Origin>,
+        environment: Option<String>,
+        snapshot: Option<crate::response_compare::Snapshot>,
     },
 }
 
 pub struct RequestTab {
     services: Services,
-    method: Entity<SelectState<Vec<SharedString>>>,
+    focus: FocusHandle,
+    method: Entity<SelectState<Vec<MethodChoice>>>,
     method_name: SharedString,
     custom_method: Entity<InputState>,
     url: Entity<InputState>,
@@ -68,11 +102,13 @@ pub struct RequestTab {
     pub name: SharedString,
     pub origin: Option<Origin>,
     pub dirty: bool,
+    pub pinned: bool,
     /// Saved examples of the request (shown in the Examples section).
     examples: Vec<Example>,
     /// The auth `Inherit` resolves to, from the collection or folder.
     inherited_auth: Auth,
     vertical: bool,
+    in_comparison: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -97,7 +133,7 @@ impl RequestTab {
             cx.subscribe_in(
                 &method,
                 window,
-                |this, _, ev: &SelectEvent<Vec<SharedString>>, window, cx| {
+                |this, _, ev: &SelectEvent<Vec<MethodChoice>>, window, cx| {
                     let SelectEvent::Confirm(Some(value)) = ev else {
                         return;
                     };
@@ -150,6 +186,7 @@ impl RequestTab {
 
         Self {
             services,
+            focus: cx.focus_handle(),
             method,
             method_name: "GET".into(),
             custom_method,
@@ -161,9 +198,11 @@ impl RequestTab {
             name: "Untitled".into(),
             origin: None,
             dirty: false,
+            pinned: false,
             examples: Vec::new(),
             inherited_auth: Auth::None,
             vertical: false,
+            in_comparison: false,
             _subscriptions: subscriptions,
         }
     }
@@ -213,17 +252,21 @@ impl RequestTab {
         examples: Vec<Example>,
         inherited: Auth,
         inherited_from: Option<String>,
+        source_settings: Option<crate::auth_editor::SourceSettings>,
         cx: &mut Context<Self>,
     ) {
         self.examples = examples.clone();
         let hint = inherited_from.map(|source| match &inherited {
-            Auth::None | Auth::Inherit => format!("Inherits from {source}, which has no auth: sent without auth."),
-            a => format!("Uses {} from {source}. Change it in the {source} settings (right-click it in the sidebar).", a.label()),
+            Auth::None | Auth::Inherit => {
+                format!("Inherits from {source}, which has no auth: sent without auth.")
+            }
+            a => format!("Uses {} from {source}.", a.label()),
         });
         self.inherited_auth = inherited;
         self.request.update(cx, |r, cx| {
             r.set_examples(examples, cx);
             r.set_inherit_hint(hint, cx);
+            r.set_source_settings(source_settings, cx);
         });
     }
 
@@ -299,7 +342,17 @@ impl RequestTab {
         cx.notify();
     }
 
-    pub fn send(&mut self, vars: Variables, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn snapshot(&self, cx: &App) -> Option<crate::response_compare::Snapshot> {
+        self.response.read(cx).snapshot()
+    }
+
+    pub fn send(
+        &mut self,
+        vars: Variables,
+        environment: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.inflight.is_some() {
             return;
         }
@@ -342,8 +395,23 @@ impl RequestTab {
                         duration: resp.timing.total,
                         size: resp.body.len() as u64,
                     };
+                    let settings = spec.settings;
                     match tokio::task::spawn_blocking(move || {
-                        let body = PreparedBody::prepare(&mut resp);
+                        let notes = if resp.body_truncated && !settings.response_schemas.is_empty()
+                        {
+                            Some(vec![
+                                "The response was truncated. Schema checks need the full response."
+                                    .into(),
+                            ])
+                        } else {
+                            oxide_core::openapi::validate_response(
+                                &settings,
+                                resp.status,
+                                &resp.body,
+                            )
+                        };
+                        let mut body = PreparedBody::prepare(&mut resp);
+                        body.schema_notes = notes;
                         (resp, body)
                     })
                     .await
@@ -388,6 +456,8 @@ impl RequestTab {
                     spec: Box::new(sent),
                     outcome,
                     origin,
+                    environment,
+                    snapshot: this.snapshot(cx),
                 });
                 cx.notify();
             })
@@ -407,32 +477,43 @@ impl RequestTab {
         }
     }
 
+    pub fn refresh_variables(&mut self, cx: &mut Context<Self>) {
+        self.request
+            .update(cx, |panel, cx| panel.refresh_variables(cx));
+    }
+
     fn render_request_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.inflight.is_some();
+        let path_count = self.request.read(cx).path_count();
         let theme = cx.theme();
-        let method_color = style::method_color(&self.method_name, cx);
-        h_flex()
+        let url_value = self.url.read(cx).value().to_string();
+        let url_field = || Input::new(&self.url).aria_label("Request URL").small();
+        let action_row = h_flex()
             .gap_2()
-            .px_3()
-            .py_2()
-            .border_b_1()
-            .border_color(theme.border)
+            .min_w_0()
+            .when(self.in_comparison, |row| row.gap_1().flex_wrap())
             .child(
                 div()
-                    .w(px(112.))
+                    .w(if self.in_comparison { px(82.) } else { px(96.) })
                     .flex_none()
-                    .text_color(method_color)
-                    .child(Select::new(&self.method).small().menu_width(px(140.))),
+                    .child(Select::new(&self.method).accessibility_label("HTTP method").small().menu_width(px(140.))),
             )
             .when(self.method_name.as_ref() == CUSTOM, |el| {
                 el.child(
                     div()
                         .w(px(110.))
                         .flex_none()
-                        .child(Input::new(&self.custom_method).small()),
+                        .child(Input::new(&self.custom_method).aria_label("Custom HTTP method").small()),
                 )
             })
-            .child(div().flex_1().child(Input::new(&self.url).small()))
+            .when(!self.in_comparison, |row| row.child(div().flex_1().min_w_0().child(url_field())))
+            .when(path_count > 0, |row| row.child(
+                Button::new("show-path-variables").small().ghost().label(format!("Path {path_count}"))
+                    .tooltip("Open path variables in Params")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.request.update(cx, |panel, cx| panel.open_paths(window, cx));
+                    })),
+            ))
             .child(
                 Button::new("copy-curl")
                     .small()
@@ -450,9 +531,11 @@ impl RequestTab {
                         Err(e) => this.show_validation(Some(e), cx),
                     })),
             )
+            .when(self.in_comparison, |row| row.child(div().flex_1()))
             .child(if running {
                 Button::new("cancel")
                     .small()
+                    .w(if self.in_comparison { px(64.) } else { px(70.) })
                     .danger()
                     .label("Cancel")
                     .tooltip("Cancel request (Esc)")
@@ -460,6 +543,7 @@ impl RequestTab {
             } else {
                 Button::new("send")
                     .small()
+                    .w(if self.in_comparison { px(64.) } else { px(70.) })
                     .primary()
                     .label("Send")
                     .tooltip(if cfg!(target_os = "macos") {
@@ -468,24 +552,61 @@ impl RequestTab {
                         "Send (Ctrl+Enter)"
                     })
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(TabEvent::Submit)))
+            });
+        v_flex()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .flex_none()
+            .bg(theme.title_bar)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(action_row)
+            .when(self.in_comparison, |bar| {
+                bar.child(
+                    div()
+                        .id("comparison-url")
+                        .w_full()
+                        .min_w_0()
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(url_value.clone()).build(window, cx)
+                        })
+                        .child(url_field()),
+                )
             })
     }
 
-    pub fn set_vertical(&mut self, vertical: bool, cx: &mut Context<Self>) {
-        self.vertical = vertical;
-        cx.notify();
+    pub fn set_layout(&mut self, vertical: bool, in_comparison: bool, cx: &mut Context<Self>) {
+        if self.vertical != vertical || self.in_comparison != in_comparison {
+            self.vertical = vertical;
+            self.in_comparison = in_comparison;
+            cx.notify();
+        }
+    }
+
+    pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
     }
 }
 
 impl Render for RequestTab {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let split = if self.vertical {
-            v_resizable("main-split")
-                .child(resizable_panel().size(px(300.)).child(self.request.clone()))
+            v_resizable("request-response-stacked")
+                .child(
+                    resizable_panel()
+                        .size(if window.viewport_size().height < px(580.) {
+                            px(164.)
+                        } else {
+                            px(280.)
+                        })
+                        .size_range(px(112.)..Pixels::MAX)
+                        .child(self.request.clone()),
+                )
                 .child(resizable_panel().child(self.response.clone()))
                 .into_any_element()
         } else {
-            h_resizable("main-split")
+            h_resizable("request-response-side-by-side")
                 .child(resizable_panel().size(px(480.)).child(self.request.clone()))
                 .child(resizable_panel().child(self.response.clone()))
                 .into_any_element()
@@ -493,6 +614,7 @@ impl Render for RequestTab {
         let danger = cx.theme().danger;
         v_flex()
             .size_full()
+            .track_focus(&self.focus)
             .child(self.render_request_bar(cx))
             .when_some(self.validation.clone(), |el, msg| {
                 el.child(div().px_3().py_1().text_sm().text_color(danger).child(msg))

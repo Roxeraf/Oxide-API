@@ -7,11 +7,13 @@ pub mod curl;
 pub mod format;
 pub mod json_tree;
 pub mod model;
+pub mod openapi;
 pub mod postman;
 pub mod resolve;
 pub mod secrets;
 pub mod text_index;
 pub mod vars;
+pub mod workflow;
 
 pub use model::{
     ApiKeyLocation, Auth, Body, ClientAuthentication, FormField, KeyValue, Method, OAuth2,

@@ -399,7 +399,7 @@ struct VarRow {
 struct EnvEditor {
     workspace: WeakEntity<Workspace>,
     /// Editing one collection's variables instead of the environments.
-    collection: Option<String>,
+    in_collection: bool,
     envs: Vec<Environment>,
     deleted: Vec<Environment>,
     selected: Option<usize>,
@@ -426,9 +426,25 @@ impl EnvEditor {
         }
     }
 
+    fn values(&self, cx: &App) -> Vec<EnvVar> {
+        self.rows
+            .iter()
+            .filter_map(|row| {
+                let name = row.name.read(cx).value().trim().to_owned();
+                (!name.is_empty()).then(|| EnvVar {
+                    name,
+                    value: row.value.read(cx).value().to_string(),
+                    secret: row.secret,
+                    enabled: row.enabled,
+                })
+            })
+            .collect()
+    }
+
     /// Writes the editor fields back into the selected environment.
     fn commit(&mut self, cx: &App) {
         let Some(ix) = self.selected else { return };
+        let vars = self.values(cx);
         let Some(env) = self.envs.get_mut(ix) else {
             return;
         };
@@ -436,19 +452,7 @@ impl EnvEditor {
         if !name.is_empty() {
             env.name = name;
         }
-        env.vars = self
-            .rows
-            .iter()
-            .filter_map(|r| {
-                let name = r.name.read(cx).value().trim().to_string();
-                (!name.is_empty()).then(|| EnvVar {
-                    name,
-                    value: r.value.read(cx).value().to_string(),
-                    secret: r.secret,
-                    enabled: r.enabled,
-                })
-            })
-            .collect();
+        env.vars = vars;
     }
 
     fn select(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -478,14 +482,9 @@ impl EnvEditor {
         }
         let (envs, deleted) = (self.envs.clone(), self.deleted.clone());
         close(window, cx);
-        let collection = self.collection.clone();
         self.workspace
-            .update(cx, |ws, cx| match collection {
-                Some(cid) => {
-                    let vars = envs.into_iter().next().map(|e| e.vars).unwrap_or_default();
-                    ws.set_collection_variables(&cid, vars, window, cx);
-                }
-                None => ws.apply_environments(envs, deleted, window, cx),
+            .update(cx, |ws, cx| {
+                ws.apply_environments(envs, deleted, window, cx)
             })
             .ok();
     }
@@ -495,7 +494,7 @@ impl Render for EnvEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let this = cx.entity().downgrade();
-        let in_collection = self.collection.is_some();
+        let in_collection = self.in_collection;
         let list = v_flex()
             .when(in_collection, |el| el.hidden())
             .w(px(170.))
@@ -672,13 +671,16 @@ impl Render for EnvEditor {
                 h_flex()
                     .items_start()
                     .gap_3()
-                    .min_h(px(260.))
-                    .child(list)
+                    .when(!in_collection, |element| {
+                        element.min_h(px(260.)).child(list)
+                    })
                     .child(editor),
             )
-            .child(footer(close, "Save", false, move |window, cx| {
-                this.update(cx, |e, cx| e.save(window, cx)).ok();
-            }))
+            .when(!in_collection, |element| {
+                element.child(footer(close, "Save", false, move |window, cx| {
+                    this.update(cx, |e, cx| e.save(window, cx)).ok();
+                }))
+            })
     }
 }
 
@@ -693,7 +695,7 @@ pub fn environments(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Wo
     let editor = cx.new(|cx| {
         let mut e = EnvEditor {
             workspace,
-            collection: None,
+            in_collection: false,
             envs,
             deleted: Vec::new(),
             selected: None,
@@ -712,103 +714,102 @@ pub fn environments(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Wo
 }
 
 pub fn collection_variables(
-    ws: &mut Workspace,
+    ws: &Workspace,
     cid: &str,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(c) = ws.collections.iter().find(|c| c.id == cid) else {
-        return;
-    };
-    let pseudo = Environment {
-        id: c.id.clone(),
-        name: c.name.clone(),
-        vars: c.variables.clone(),
-    };
-    let title = format!("Variables · {}", c.name);
-    let workspace = cx.entity().downgrade();
-    let cid = cid.to_string();
-    let editor = cx.new(|cx| {
-        let mut e = EnvEditor {
-            workspace,
-            collection: Some(cid),
-            envs: vec![pseudo],
-            deleted: Vec::new(),
-            selected: None,
-            name: cx.new(|cx| InputState::new(window, cx)),
-            rows: Vec::new(),
-        };
-        e.select(Some(0), window, cx);
-        e
-    });
-    window.open_dialog(cx, move |dialog, _, _| {
-        dialog
-            .title(title.clone())
-            .w(px(720.))
-            .child(editor.clone())
-    });
+    item_settings_page(
+        ws,
+        Target::Collection {
+            cid: cid.to_owned(),
+        },
+        SettingsPage::Variables,
+        window,
+        cx,
+    );
 }
 
 // ---- collection and folder settings ----------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsPage {
+    Authentication,
+    Variables,
+    Documentation,
+}
 
 struct SettingsForm {
     workspace: WeakEntity<Workspace>,
     target: Target,
     auth: Entity<crate::auth_editor::AuthEditor>,
     description: Entity<EditorState>,
+    variables: Option<Entity<EnvEditor>>,
+    page: SettingsPage,
 }
 
 impl Render for SettingsForm {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let this = cx.entity().downgrade();
-        let is_folder = !matches!(self.target, Target::Collection { .. });
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.weak_entity();
+        let height = (window.viewport_size().height - px(208.)).clamp(px(200.), px(480.));
+        let with_vars = self.variables.is_some();
+        let index = match self.page {
+            SettingsPage::Authentication => 0,
+            SettingsPage::Variables => 1,
+            SettingsPage::Documentation => {
+                if with_vars {
+                    2
+                } else {
+                    1
+                }
+            }
+        };
+        let page = match self.page {
+            SettingsPage::Authentication => self.auth.clone().into_any_element(),
+            SettingsPage::Variables => div()
+                .id("collection-variable-page")
+                .h_full()
+                .overflow_y_scroll()
+                .p_3()
+                .children(self.variables.clone())
+                .into_any_element(),
+            SettingsPage::Documentation => {
+                Editor::new(&self.description).h_full().into_any_element()
+            }
+        };
         v_flex()
-            .gap_3()
+            .gap_2()
             .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Authorization"),
+                TabBar::new("collection-settings-page")
+                    .underline()
+                    .small()
+                    .selected_index(index)
+                    .child(Tab::new().label("Authentication"))
+                    .when(with_vars, |bar| bar.child(Tab::new().label("Variables")))
+                    .child(Tab::new().label("Documentation"))
+                    .on_click(cx.listener(|this, index: &usize, _, cx| {
+                        this.page = match *index {
+                            0 => SettingsPage::Authentication,
+                            1 if this.variables.is_some() => SettingsPage::Variables,
+                            _ => SettingsPage::Documentation,
+                        };
+                        cx.notify();
+                    })),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(if is_folder {
-                        "Requests in this folder that use \"Inherit\" are sent with this auth."
-                    } else {
-                        "Requests and folders that use \"Inherit\" are sent with this auth. \
-                 Credentials are kept in the system keychain, not in the collection files."
-                    }),
-            )
-            .child(
-                div()
-                    .id("settings-auth")
-                    .max_h(px(380.))
-                    .overflow_y_scroll()
-                    .child(self.auth.clone()),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Documentation (Markdown)"),
-            )
-            .child(
-                div()
-                    .h(px(140.))
-                    .child(Editor::new(&self.description).h_full()),
-            )
+            .child(div().h(height).min_h_0().child(page))
             .child(footer(close, "Save", false, move |window, cx| {
                 this.update(cx, |f, cx| {
                     let auth = f.auth.read(cx).auth(cx);
                     let description = f.description.read(cx).value().to_string();
+                    let vars = f
+                        .variables
+                        .as_ref()
+                        .map(|editor| editor.read(cx).values(cx));
                     let target = f.target.clone();
                     close(window, cx);
                     f.workspace
                         .update(cx, |ws, cx| {
-                            ws.apply_item_settings(&target, auth, description, window, cx)
+                            ws.apply_item_settings(&target, auth, description, vars, window, cx)
                         })
                         .ok();
                 })
@@ -819,8 +820,18 @@ impl Render for SettingsForm {
 
 /// Auth and documentation of a collection or folder.
 pub fn item_settings(
-    ws: &mut Workspace,
+    ws: &Workspace,
     target: Target,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    item_settings_page(ws, target, SettingsPage::Authentication, window, cx);
+}
+
+fn item_settings_page(
+    ws: &Workspace,
+    target: Target,
+    page: SettingsPage,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -856,23 +867,56 @@ pub fn item_settings(
         Target::Request { .. } => return,
     };
     let services = ws.services.clone();
-    let origin_cid = c.id.clone();
-    let ws_weak = cx.entity().downgrade();
+    let workspace = cx.weak_entity();
+    let variables = matches!(target, Target::Collection { .. }).then(|| {
+        let pseudo = Environment {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            vars: c.variables.clone(),
+        };
+        cx.new(|cx| {
+            let mut editor = EnvEditor {
+                workspace: workspace.clone(),
+                in_collection: true,
+                envs: vec![pseudo],
+                deleted: Vec::new(),
+                selected: None,
+                name: cx.new(|cx| InputState::new(window, cx)),
+                rows: Vec::new(),
+            };
+            editor.select(Some(0), window, cx);
+            editor
+        })
+    });
+    let cid = c.id.clone();
+    let ws_weak = workspace.clone();
+    let draft = variables.clone();
     let vars: crate::auth_editor::VarsFn = Rc::new(move |cx: &App| {
-        ws_weak
-            .upgrade()
-            .and_then(|w| {
-                let w = w.read(cx);
-                let c = w.collections.iter().find(|c| c.id == origin_cid)?;
-                Some(oxide_core::collection::layered_variables(
-                    Some(c),
-                    w.active_environment(),
-                ))
-            })
-            .unwrap_or_default()
+        let Some(workspace) = ws_weak.upgrade() else {
+            return Default::default();
+        };
+        let ws = workspace.read(cx);
+        let active = ws.active_environment();
+        let Some(editor) = draft.as_ref() else {
+            let collection = ws.collections.iter().find(|c| c.id == cid);
+            return oxide_core::collection::layered_variables(collection, active);
+        };
+        let mut result = oxide_core::Variables::new();
+        let collection_values = editor.read(cx).values(cx);
+        for var in collection_values
+            .iter()
+            .chain(active.into_iter().flat_map(|env| &env.vars))
+            .filter(|var| var.enabled)
+        {
+            if var.secret {
+                result.set_secret(&var.name, &var.value);
+            } else {
+                result.set(&var.name, &var.value);
+            }
+        }
+        result
     });
     let is_folder = hint.is_some();
-    let workspace = cx.entity().downgrade();
     let form = cx.new(|cx| {
         let auth_editor = cx.new(|cx| {
             let mut e = crate::auth_editor::AuthEditor::new(services, is_folder, window, cx);
@@ -896,10 +940,12 @@ pub fn item_settings(
             target,
             auth: auth_editor,
             description: description_editor,
+            variables,
+            page,
         }
     });
     window.open_dialog(cx, move |dialog, _, _| {
-        dialog.title(title.clone()).w(px(680.)).child(form.clone())
+        dialog.title(title.clone()).w(px(720.)).child(form.clone())
     });
 }
 
@@ -938,6 +984,16 @@ fn import_file(path: PathBuf) -> Result<Imported, String> {
         ));
     }
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let openapi = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
+        || serde_json::from_str::<serde_json::Value>(&text)
+            .is_ok_and(|value| value.get("openapi").is_some());
+    if openapi {
+        return oxide_core::openapi::import(&text)
+            .map(|result| Imported::Collection(Box::new(result)));
+    }
     use oxide_core::postman::{PostmanError, import_collection, import_environment};
     match import_collection(&text) {
         Ok(c) => Ok(Imported::Collection(Box::new(c))),
@@ -1036,13 +1092,20 @@ impl ImportForm {
                         match result {
                             Ok(imported) => {
                                 close(window, cx);
-                                this.workspace
-                                    .update(cx, |ws, cx| {
-                                        let (summary, lines) =
-                                            apply_import(ws, imported, window, cx);
-                                        show_import_result(ws, vec![summary], lines, window, cx);
-                                    })
-                                    .ok();
+                                let workspace = this.workspace.clone();
+                                window.defer(cx, move |window, cx| {
+                                    workspace
+                                        .update(cx, |ws, cx| {
+                                            preview_import(
+                                                ws,
+                                                vec![imported],
+                                                Vec::new(),
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                });
                             }
                             Err(e) => {
                                 this.error = Some(e.into());
@@ -1113,29 +1176,6 @@ fn apply_import(
     }
 }
 
-/// Shows what an import did: a toast when there is nothing to report.
-fn show_import_result(
-    ws: &mut Workspace,
-    summaries: Vec<String>,
-    lines: Vec<String>,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    let summary = match summaries.len() {
-        0 => "Nothing was imported.".to_string(),
-        1 => format!("Imported {}. Scripts were not run.", summaries[0]),
-        n => format!(
-            "Imported {n} files: {}. Scripts were not run.",
-            summaries.join("; ")
-        ),
-    };
-    if lines.is_empty() && !summaries.is_empty() {
-        ws.toast(summary, window, cx);
-    } else {
-        report(window, cx, "Import report", summary, lines);
-    }
-}
-
 /// Imports files dropped on the window (or picked): every file that is a
 /// Postman collection or environment; the rest are listed.
 pub fn import_paths(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Workspace>) {
@@ -1152,15 +1192,21 @@ pub fn import_paths(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<W
                         rd.filter_map(|e| e.ok().map(|e| e.path()))
                             .filter(|p| {
                                 p.is_file()
-                                    && p.extension()
-                                        .is_some_and(|x| x.eq_ignore_ascii_case("json"))
+                                    && p.extension().and_then(|x| x.to_str()).is_some_and(|ext| {
+                                        ["json", "yaml", "yml"]
+                                            .iter()
+                                            .any(|kind| ext.eq_ignore_ascii_case(kind))
+                                    })
                             })
                             .collect()
                     })
                     .unwrap_or_default();
                 inner.sort();
                 if inner.is_empty() {
-                    out.push((path, Err("folder without .json files".to_string())));
+                    out.push((
+                        path,
+                        Err("folder without .json, .yaml or .yml files".to_string()),
+                    ));
                 }
                 for p in inner {
                     let r = import_file(p.clone());
@@ -1176,7 +1222,7 @@ pub fn import_paths(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<W
     cx.spawn_in(window, async move |this, cx| {
         let results = task.await;
         this.update_in(cx, |ws, window, cx| {
-            let mut summaries = Vec::new();
+            let mut imports = Vec::new();
             let mut lines = Vec::new();
             for (path, result) in results {
                 let file = path
@@ -1184,19 +1230,155 @@ pub fn import_paths(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<W
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| path.display().to_string());
                 match result {
-                    Ok(imported) => {
-                        let (summary, notes) = apply_import(ws, imported, window, cx);
-                        summaries.push(summary);
-                        lines.extend(notes);
-                    }
+                    Ok(imported) => imports.push(imported),
                     Err(e) => lines.push(format!("{file}: not imported ({e})")),
                 }
             }
-            show_import_result(ws, summaries, lines, window, cx);
+            preview_import(ws, imports, lines, window, cx);
         })
         .ok();
     })
     .detach();
+}
+
+/// Parse and review every import before any data is written.
+fn preview_import(
+    ws: &Workspace,
+    mut imports: Vec<Imported>,
+    mut notes: Vec<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if imports.is_empty() {
+        report(
+            window,
+            cx,
+            "Import preview",
+            "No files are ready to import.".into(),
+            notes,
+        );
+        return;
+    }
+    let mut collection_names: Vec<_> = ws.collections.iter().map(|c| c.name.clone()).collect();
+    let mut environment_names: Vec<_> = ws.environments.iter().map(|e| e.name.clone()).collect();
+    for item in &mut imports {
+        let (name, names) = match item {
+            Imported::Collection(item) => (&mut item.collection.name, &mut collection_names),
+            Imported::Environment(item) => (&mut item.name, &mut environment_names),
+        };
+        let copy = oxide_core::postman::import_copy_name(name, names.iter().map(String::as_str));
+        if copy != *name {
+            notes.push(format!("{name} already exists. Importing as {copy}."));
+            *name = copy;
+        }
+        names.push(name.clone());
+    }
+    let pending_environments: Vec<_> = imports
+        .iter()
+        .filter_map(|item| match item {
+            Imported::Environment(env) => Some(env),
+            _ => None,
+        })
+        .collect();
+    let collections = imports
+        .iter()
+        .filter(|item| matches!(item, Imported::Collection(_)))
+        .count();
+    let environments = imports.len() - collections;
+    let mut requests = 0;
+    for item in &imports {
+        let Imported::Collection(imported) = item else {
+            continue;
+        };
+        let collection = &imported.collection;
+        let vars =
+            oxide_core::collection::layered_variables(Some(collection), ws.active_environment());
+        requests += collection.request_count();
+        notes.extend(
+            report_lines(&imported.notes)
+                .into_iter()
+                .map(|line| format!("{} · {line}", collection.name)),
+        );
+        let mut missing = std::collections::BTreeSet::new();
+        collection.for_each_request(|_, request| {
+            let mut spec = request.spec.clone();
+            if let Some(auth) = collection.effective_auth(&request.id) {
+                spec.auth = auth;
+            }
+            missing.extend(
+                crate::inspector::variable_names(&spec)
+                    .into_iter()
+                    .filter(|name| vars.get(name).is_none()),
+            );
+        });
+        if !missing.is_empty() {
+            for environment in &pending_environments {
+                let supplied =
+                    oxide_core::collection::layered_variables(Some(collection), Some(environment));
+                let available: Vec<_> = missing
+                    .iter()
+                    .filter(|name| supplied.get(name).is_some())
+                    .cloned()
+                    .collect();
+                if !available.is_empty() {
+                    notes.push(format!(
+                        "{} · Select imported environment {} to use: {}",
+                        collection.name,
+                        environment.name,
+                        available.join(", ")
+                    ));
+                }
+            }
+            notes.push(format!(
+                "{} · Missing values in the active environment and collection: {}",
+                collection.name,
+                missing.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+    let summary =
+        format!("{collections} collections · {requests} requests · {environments} environments");
+    let pending = std::rc::Rc::new(std::cell::RefCell::new(Some(imports)));
+    let workspace = cx.weak_entity();
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let pending = pending.clone();
+        let workspace = workspace.clone();
+        let muted = cx.theme().muted_foreground;
+        dialog.title("Import preview").w(px(620.)).child(
+            v_flex()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(summary.clone()),
+                )
+                .child(
+                    v_flex()
+                        .id("import-preview-notes")
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(muted)
+                        .children(notes.iter().cloned().map(|line| div().child(line))),
+                )
+                .child(footer(close, "Import", false, move |window, cx| {
+                    let Some(imports) = pending.borrow_mut().take() else {
+                        return;
+                    };
+                    close(window, cx);
+                    workspace
+                        .update(cx, |ws, cx| {
+                            for imported in imports {
+                                apply_import(ws, imported, window, cx);
+                            }
+                            ws.toast("Import added to the workspace", window, cx);
+                        })
+                        .ok();
+                })),
+        )
+    });
 }
 
 /// The full import report, in a dialog the user dismisses.
@@ -1247,10 +1429,14 @@ impl Render for ImportForm {
                     .segmented()
                     .xsmall()
                     .selected_index(if self.kind == ImportKind::File { 0 } else { 1 })
-                    .child(Tab::new().label("Postman file"))
+                    .child(Tab::new().label("Collection or specification"))
                     .child(Tab::new().label("cURL command"))
                     .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        this.kind = if *ix == 0 { ImportKind::File } else { ImportKind::Curl };
+                        this.kind = if *ix == 0 {
+                            ImportKind::File
+                        } else {
+                            ImportKind::Curl
+                        };
                         this.error = None;
                         cx.notify();
                     })),
@@ -1262,36 +1448,48 @@ impl Render for ImportForm {
                         h_flex()
                             .gap_2()
                             .child(div().flex_1().child(Input::new(&self.path).small()))
-                            .child(
-                                Button::new("browse")
-                                    .small()
-                                    .label("Browse…")
-                                    .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
-                            ),
+                            .child(Button::new("browse").small().label("Browse…").on_click(
+                                cx.listener(|this, _, window, cx| this.browse(window, cx)),
+                            )),
                     )
                     .child(div().text_xs().text_color(theme.muted_foreground).child(
-                        "Postman Collection v2.0/v2.1 or Postman environment (JSON). Scripts are never run; \
-                         everything that is not imported is listed afterwards. Tip: you can also drop \
+                        "Postman collection or environment (JSON) and OpenAPI 3 (JSON or YAML). \
+                         Review compatibility notes before importing. Tip: you can also drop \
                          one or more files (or a folder) anywhere on the window.",
                     ))
                     .into_any_element(),
-                ImportKind::Curl => v_flex()
-                    .gap_2()
-                    .child(div().h(px(160.)).child(Editor::new(&self.curl).h_full()))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(
-                        "Opens in a new tab. Unsupported flags are listed after import.",
-                    ))
-                    .into_any_element(),
+                ImportKind::Curl => {
+                    v_flex()
+                        .gap_2()
+                        .child(div().h(px(160.)).child(Editor::new(&self.curl).h_full()))
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(
+                            "Opens in a new tab. Unsupported flags are listed after import.",
+                        ))
+                        .into_any_element()
+                }
             })
-            .when_some(self.error.clone(), |el, e| el.child(div().text_sm().text_color(theme.danger).child(e)))
-            .child(footer(close, if self.busy { "Importing…" } else { "Import" }, false, move |window, cx| {
-                this.update(cx, |f, cx| {
-                    if !f.busy {
-                        f.run(window, cx);
-                    }
-                })
-                .ok();
-            }))
+            .when_some(self.error.clone(), |el, e| {
+                el.child(div().text_sm().text_color(theme.danger).child(e))
+            })
+            .child(footer(
+                close,
+                if self.busy {
+                    "Reading…"
+                } else if self.kind == ImportKind::File {
+                    "Preview"
+                } else {
+                    "Import"
+                },
+                false,
+                move |window, cx| {
+                    this.update(cx, |f, cx| {
+                        if !f.busy {
+                            f.run(window, cx);
+                        }
+                    })
+                    .ok();
+                },
+            ))
     }
 }
 
@@ -1309,7 +1507,7 @@ pub fn import(_ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspa
         ImportForm {
             workspace,
             kind: ImportKind::File,
-            path: cx.new(|cx| InputState::new(window, cx).placeholder("Path to a .json export")),
+            path: cx.new(|cx| InputState::new(window, cx).placeholder("Path to a .json, .yaml or .yml file")),
             curl,
             error: None,
             busy: false,

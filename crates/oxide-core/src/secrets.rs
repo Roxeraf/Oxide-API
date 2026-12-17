@@ -163,6 +163,73 @@ pub fn is_sensitive_query_name(name: &str) -> bool {
     NAMES.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
+/// Recognizes credential fields in imported variables and structured examples.
+/// Generic data fields such as `key` are kept.
+pub fn is_credential_field(name: &str) -> bool {
+    let normalized: String = name
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|byte| byte.to_ascii_lowercase() as char)
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "password"
+            | "passwd"
+            | "pwd"
+            | "clientsecret"
+            | "secret"
+            | "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "bearertoken"
+            | "apikey"
+            | "xapikey"
+            | "apitoken"
+            | "privatekey"
+            | "authorization"
+            | "cookie"
+            | "setcookie"
+    )
+}
+
+/// Masks recognized fields in a JSON document, including nested objects and arrays.
+/// Non-JSON text is preserved verbatim.
+pub fn redact_example_json(text: &mut String) -> usize {
+    fn redact(value: &mut serde_json::Value) -> usize {
+        match value {
+            serde_json::Value::Object(fields) => fields
+                .iter_mut()
+                .map(|(key, value)| {
+                    if is_credential_field(key) {
+                        if value.is_null() || matches!(value.as_str(), Some("" | "<redacted>")) {
+                            return 0;
+                        }
+                        *value = "<redacted>".into();
+                        1
+                    } else {
+                        redact(value)
+                    }
+                })
+                .sum(),
+            serde_json::Value::Array(items) => items.iter_mut().map(redact).sum(),
+            _ => 0,
+        }
+    }
+
+    if !text.trim_start().starts_with(['{', '[']) {
+        return 0;
+    }
+    let Ok(mut value) = serde_json::from_str(text) else {
+        return 0;
+    };
+    let count = redact(&mut value);
+    if count > 0 {
+        *text = value.to_string();
+    }
+    count
+}
+
 /// The slot names [`take_secrets`] would use for `spec`, whether or not they currently hold a value.
 pub fn secret_slots(spec: &RequestSpec) -> Vec<String> {
     let mut copy = spec.clone();

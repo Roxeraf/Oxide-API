@@ -3,13 +3,15 @@
 //! Rows are flattened on each render and drawn with a virtualized list, so
 //! large collections and long histories cost only the visible rows.
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Input,
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     tab::{Tab, TabBar},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -59,6 +61,7 @@ pub struct Row {
     method: Option<SharedString>,
     detail: Option<(SharedString, Hsla)>,
     expanded: Option<bool>,
+    request_id: Option<String>,
 }
 
 fn collapse_key(cid: &str, path: &[usize]) -> String {
@@ -97,6 +100,7 @@ fn tree_rows(ws: &Workspace, filter: &str) -> Vec<Row> {
             method: None,
             detail: None,
             expanded: Some(expanded),
+            request_id: None,
         });
         if expanded {
             item_rows(ws, c, &c.items, &mut Vec::new(), 1, filter, &mut rows);
@@ -133,6 +137,7 @@ fn item_rows(
                         method: None,
                         detail: None,
                         expanded: Some(expanded),
+                        request_id: None,
                     });
                     if expanded {
                         item_rows(ws, c, &f.items, path, depth + 1, sub_filter, rows);
@@ -151,6 +156,7 @@ fn item_rows(
                         method: Some(r.spec.method.as_str().to_string().into()),
                         detail: None,
                         expanded: None,
+                        request_id: Some(r.id.clone()),
                     });
                 }
             }
@@ -185,12 +191,13 @@ fn history_rows(ws: &Workspace, filter: &str, cx: &App) -> Vec<Row> {
                 method: Some(e.spec.method.as_str().to_string().into()),
                 detail: Some((format!("{status} · {}", ago(now - e.at_ms)).into(), color)),
                 expanded: None,
+                request_id: None,
             }
         })
         .collect()
 }
 
-fn ago(ms: i64) -> String {
+pub(crate) fn ago(ms: i64) -> String {
     let s = (ms / 1000).max(0);
     match s {
         0..60 => "now".into(),
@@ -210,42 +217,43 @@ pub fn render(ws: &mut Workspace, _window: &mut Window, cx: &mut Context<Workspa
     let count = ws.sidebar_rows.len();
     let mode = ws.sidebar_mode;
 
-    let header = h_flex()
-        .h(px(32.))
+    let navigation = TabBar::new("sidebar-mode")
+        .segmented()
+        .xsmall()
+        .selected_index(usize::from(mode == SidebarMode::History))
+        .child(Tab::new().label("Collections"))
+        .child(Tab::new().label("History"))
+        .on_click(cx.listener(|this, ix: &usize, _, cx| {
+            this.sidebar_mode = if *ix == 0 {
+                SidebarMode::Collections
+            } else {
+                SidebarMode::History
+            };
+            cx.notify();
+        }));
+
+    let tools = h_flex()
         .px_2()
+        .pb_2()
         .gap_1()
-        .border_b_1()
-        .border_color(theme.border)
         .child(
-            TabBar::new("sidebar-mode")
-                .segmented()
-                .xsmall()
-                .selected_index(if mode == SidebarMode::Collections {
-                    0
-                } else {
-                    1
-                })
-                .child(Tab::new().label("Collections"))
-                .child(Tab::new().label("History"))
-                .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                    this.sidebar_mode = if *ix == 0 {
-                        SidebarMode::Collections
-                    } else {
-                        SidebarMode::History
-                    };
-                    cx.notify();
-                })),
+            div().flex_1().min_w_0().child(
+                Input::new(&ws.filter)
+                    .aria_label("Filter collections or history")
+                    .small()
+                    .cleanable(true),
+            ),
         )
-        .child(div().flex_1())
         .when(mode == SidebarMode::Collections, |el| {
             el.child(
                 Button::new("new-collection")
                     .ghost()
-                    .xsmall()
-                    .label("+")
+                    .small()
+                    .icon(IconName::Plus)
+                    .accessibility_label("New collection")
                     .tooltip("New collection")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let ws = cx.entity().downgrade();
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        let ws = cx.weak_entity();
                         crate::dialogs::prompt_name(
                             window,
                             cx,
@@ -259,15 +267,15 @@ pub fn render(ws: &mut Workspace, _window: &mut Window, cx: &mut Context<Workspa
                                 .ok();
                             },
                         );
-                        let _ = this;
                     })),
             )
             .child(
                 Button::new("import")
                     .ghost()
-                    .xsmall()
-                    .label("Import…")
-                    .tooltip("Import a Postman collection or environment, or a cURL command (or drop files on the window)")
+                    .small()
+                    .icon(IconName::Inbox)
+                    .accessibility_label("Import collection or request")
+                    .tooltip("Import Postman files or a cURL command")
                     .on_click(
                         cx.listener(|this, _, window, cx| crate::dialogs::import(this, window, cx)),
                     ),
@@ -283,7 +291,7 @@ pub fn render(ws: &mut Workspace, _window: &mut Window, cx: &mut Context<Workspa
                         .label("Clear")
                         .tooltip("Delete all history entries")
                         .on_click(cx.listener(|_, _, window, cx| {
-                            let ws = cx.entity().downgrade();
+                            let ws = cx.weak_entity();
                             crate::dialogs::confirm(
                                 window,
                                 cx,
@@ -306,9 +314,7 @@ pub fn render(ws: &mut Workspace, _window: &mut Window, cx: &mut Context<Workspa
     } else if !filter.is_empty() {
         Some("Nothing matches the filter.")
     } else if mode == SidebarMode::Collections {
-        Some(
-            "No collections yet. Save a request with Ctrl+S, create one with +, or drop Postman collection files (.json) anywhere on this window.",
-        )
+        Some("No collections yet. Create one or drop a Postman file here.")
     } else if ws.history.is_none() {
         Some("History is off.")
     } else {
@@ -320,18 +326,21 @@ pub fn render(ws: &mut Workspace, _window: &mut Window, cx: &mut Context<Workspa
         .bg(theme.sidebar)
         .border_r_1()
         .border_color(theme.border)
-        .child(header)
-        .child(div().p_2().child(Input::new(&ws.filter).xsmall().cleanable(true)))
-        .when(ws.store_warning.is_some() && mode == SidebarMode::Collections, |el| {
-            el.child(
-                div()
-                    .px_3()
-                    .pb_2()
-                    .text_xs()
-                    .text_color(theme.warning)
-                    .child("No OS credential store: secrets typed into requests are kept only until the app closes."),
-            )
-        })
+        .child(div().p_2().child(navigation))
+        .child(tools)
+        .when(
+            ws.store_warning.is_some() && mode == SidebarMode::Collections,
+            |el| {
+                el.child(
+                    div()
+                        .px_3()
+                        .pb_2()
+                        .text_xs()
+                        .text_color(theme.warning)
+                        .child("Credential store unavailable. Secrets stay in this session."),
+                )
+            },
+        )
         .child(match empty_text {
             Some(text) => div()
                 .px_3()
@@ -355,57 +364,139 @@ fn render_rows(
     cx: &mut Context<Workspace>,
 ) -> Vec<AnyElement> {
     let theme = cx.theme().clone();
-    let ws = cx.entity().downgrade();
+    let ws = cx.weak_entity();
+    let active_origin = this
+        .active_tab()
+        .and_then(|tab| tab.read(cx).origin.as_ref());
     range
         .filter_map(|ix| this.sidebar_rows.get(ix).cloned().map(|row| (ix, row)))
         .map(|(ix, row)| {
-            let method_color = row.method.as_ref().map(|m| style::method_color(m, cx));
             let kind = row.kind.clone();
             let click_kind = row.kind.clone();
+            let key_kind = row.kind.clone();
+            let selected = match (&row.kind, row.request_id.as_deref(), active_origin) {
+                (RowKind::Tree(Target::Request { cid, .. }), Some(id), Some(origin)) => {
+                    cid == &origin.collection_id && id == origin.request_id
+                }
+                _ => false,
+            };
+            let full_label = row.label.clone();
+            let accessible_name = match &row.method {
+                Some(method) => format!("{method} {full_label}"),
+                None => full_label.to_string(),
+            };
+            let icon = match &row.kind {
+                RowKind::Tree(Target::Collection { .. }) => Some(IconName::Folder),
+                RowKind::Tree(Target::Folder { .. }) if row.expanded == Some(true) => {
+                    Some(IconName::FolderOpen)
+                }
+                RowKind::Tree(Target::Folder { .. }) => Some(IconName::FolderClosed),
+                _ => None,
+            };
             let el = h_flex()
                 .id(("row", ix))
+                .relative()
                 .w_full()
-                .h(px(26.))
-                .pl(px(8. + row.depth as f32 * 14.))
+                .h(style::SIDEBAR_ROW_HEIGHT)
+                .pl(px(8. + row.depth as f32 * 12.))
                 .pr_2()
                 .gap_1p5()
-                .text_xs()
+                .border_1()
+                .border_color(transparent_black())
+                .text_size(px(12.))
                 .cursor_pointer()
-                .hover(|s| s.bg(theme.sidebar_accent))
-                .when_some(row.expanded, |el, open| {
-                    el.child(
+                .tab_index(0)
+                .role(if row.expanded.is_some() {
+                    Role::Button
+                } else {
+                    Role::ListItem
+                })
+                .aria_label(accessible_name)
+                .focus_visible(|s| s.border_color(theme.ring))
+                .tooltip(move |window, cx| Tooltip::new(full_label.clone()).build(window, cx))
+                .when(row.request_id.is_some(), |el| el.aria_selected(selected))
+                .when(selected, |el| {
+                    el.bg(theme.list_active).child(
                         div()
-                            .w(px(10.))
-                            .text_color(theme.muted_foreground)
-                            .child(if open { "▾" } else { "▸" }),
+                            .absolute()
+                            .left_0()
+                            .top_1()
+                            .bottom_1()
+                            .w(px(2.))
+                            .bg(theme.ring),
                     )
                 })
-                .when_some(row.method.clone(), |el, m| {
-                    let short: SharedString = match m.as_ref() {
-                        "DELETE" => "DEL".into(),
-                        "OPTIONS" => "OPT".into(),
-                        "PATCH" => "PTCH".into(),
-                        _ => m,
+                .when(!selected, |el| el.hover(|s| s.bg(theme.sidebar_accent)))
+                .when_some(row.expanded, |el, open| {
+                    let collection = match &row.kind {
+                        RowKind::Tree(Target::Collection { cid }) => Some(cid.clone()),
+                        _ => None,
+                    };
+                    if let Some(cid) = collection {
+                        return el.child(
+                            Button::new(("toggle-collection", ix))
+                                .ghost()
+                                .xsmall()
+                                .icon(if open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .accessibility_label(if open {
+                                    "Collapse collection"
+                                } else {
+                                    "Expand collection"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_tree(&Target::Collection { cid: cid.clone() }, cx);
+                                })),
+                        );
+                    }
+                    el.aria_expanded(open).child(
+                        Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(12.))
+                        .text_color(theme.muted_foreground),
+                    )
+                })
+                .when_some(icon, |el, icon| {
+                    el.child(
+                        Icon::new(icon)
+                            .size(px(14.))
+                            .text_color(theme.muted_foreground),
+                    )
+                })
+                .when_some(row.method.clone(), |el, method| {
+                    let short = match method.as_ref() {
+                        "DELETE" => "DEL",
+                        "OPTIONS" => "OPT",
+                        "PATCH" => "PTCH",
+                        "CONNECT" => "CONN",
+                        name => name,
                     };
                     el.child(
-                        div()
-                            .w(px(30.))
-                            .flex_none()
-                            .text_color(method_color.unwrap_or(theme.foreground))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(10.))
-                            .child(short),
+                        div().w(px(34.)).flex_none().overflow_hidden().child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(style::method_color(&method, cx))
+                                .truncate()
+                                .child(short.to_owned()),
+                        ),
                     )
                 })
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
+                        .truncate()
                         .when(
-                            matches!(row.kind, RowKind::Tree(Target::Collection { .. })),
+                            selected
+                                || matches!(row.kind, RowKind::Tree(Target::Collection { .. })),
                             |el| el.font_weight(FontWeight::SEMIBOLD),
                         )
                         .child(row.label.clone()),
@@ -413,6 +504,12 @@ fn render_rows(
                 .when_some(row.detail.clone(), |el, (text, color)| {
                     el.child(div().flex_none().text_color(color).child(text))
                 })
+                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        this.row_clicked(&key_kind, window, cx);
+                    }
+                }))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.row_clicked(&click_kind, window, cx)
                 }));
@@ -443,6 +540,12 @@ fn row_menu(
             .item(item("Open", ws, kind, MenuAction::Open))
             .item(item("Copy as cURL", ws, kind, MenuAction::CopyCurl))
             .separator()
+            .item(item(
+                "Use response as reference",
+                ws,
+                kind,
+                MenuAction::Reference,
+            ))
             .item(item("Delete entry", ws, kind, MenuAction::Delete)),
         RowKind::Tree(Target::Request { .. }) => menu
             .item(item("Open", ws, kind, MenuAction::Open))
@@ -500,6 +603,7 @@ pub enum MenuAction {
     NewRequest,
     NewFolder,
     Variables,
+    Reference,
     Settings,
     Export,
     Reveal,
@@ -511,14 +615,19 @@ impl Workspace {
             RowKind::Tree(Target::Request { .. }) | RowKind::History(_) => {
                 self.menu_action(kind, MenuAction::Open, window, cx)
             }
-            RowKind::Tree(t) => {
-                let key = collapse_key(t.cid(), t.path());
-                if !self.collapsed.remove(&key) {
-                    self.collapsed.insert(key);
-                }
-                cx.notify();
+            RowKind::Tree(t @ Target::Collection { .. }) => {
+                crate::dialogs::item_settings(self, t.clone(), window, cx);
             }
+            RowKind::Tree(t) => self.toggle_tree(t, cx),
         }
+    }
+
+    fn toggle_tree(&mut self, target: &Target, cx: &mut Context<Self>) {
+        let key = collapse_key(target.cid(), target.path());
+        if !self.collapsed.remove(&key) {
+            self.collapsed.insert(key);
+        }
+        cx.notify();
     }
 
     fn request_at(&self, cid: &str, path: &[usize]) -> Option<&SavedRequest> {
@@ -675,6 +784,11 @@ impl Workspace {
                 let RowKind::Tree(t) = kind else { return };
                 crate::dialogs::move_item(self, t.clone(), window, cx);
             }
+            MenuAction::Reference => {
+                if let RowKind::History(id) = kind {
+                    self.set_reference(*id, window, cx);
+                }
+            }
             MenuAction::Variables => {
                 let RowKind::Tree(t) = kind else { return };
                 let cid = t.cid().to_string();
@@ -703,6 +817,7 @@ impl Workspace {
         t: &Target,
         auth: oxide_core::Auth,
         description: String,
+        variables: Option<Vec<oxide_core::collection::EnvVar>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -717,6 +832,9 @@ impl Workspace {
                     a => a,
                 };
                 c.description = description;
+                if let Some(vars) = variables {
+                    c.variables = vars;
+                }
             }
             Target::Folder { path, .. } => match c.item_mut(path) {
                 Some(Item::Folder(f)) => {
@@ -729,6 +847,7 @@ impl Workspace {
         }
         self.persist_collection(t.cid(), window, cx);
         self.refresh_all_tab_contexts(cx);
+        self.refresh_variable_previews(cx);
         cx.notify();
     }
 

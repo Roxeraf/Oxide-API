@@ -81,10 +81,34 @@ impl HttpResponse {
     }
 }
 
+/// Keep cookie sessions within an origin, including its scheme and port.
+#[derive(Default)]
+struct SessionCookies(Mutex<HashMap<url::Origin, reqwest::cookie::Jar>>);
+
+impl reqwest::cookie::CookieStore for SessionCookies {
+    fn set_cookies(
+        &self,
+        headers: &mut dyn Iterator<Item = &reqwest::header::HeaderValue>,
+        url: &Url,
+    ) {
+        let mut jars = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        jars.entry(url.origin())
+            .or_default()
+            .set_cookies(headers, url);
+    }
+
+    fn cookies(&self, url: &Url) -> Option<reqwest::header::HeaderValue> {
+        let jars = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        jars.get(&url.origin())?.cookies(url)
+    }
+}
+
 /// Executes requests. Cheap to share (`Arc`) and safe to use concurrently.
 pub struct HttpEngine {
     config: EngineConfig,
     clients: Mutex<HashMap<bool, reqwest::Client>>,
+    // Keep sessions established with TLS verification disabled separate.
+    session_cookies: Option<[Arc<SessionCookies>; 2]>,
 }
 
 impl HttpEngine {
@@ -92,6 +116,26 @@ impl HttpEngine {
         Self {
             config,
             clients: Mutex::new(HashMap::new()),
+            session_cookies: None,
+        }
+    }
+
+    /// Enables a session-only cookie jar for the interactive client.
+    pub fn with_session_cookies(config: EngineConfig) -> Self {
+        Self {
+            session_cookies: Some([Arc::default(), Arc::default()]),
+            ..Self::new(config)
+        }
+    }
+
+    pub fn clear_session_cookies(&self) {
+        if let Some(jars) = &self.session_cookies {
+            for jar in jars {
+                jar.0
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clear();
+            }
         }
     }
 
@@ -107,6 +151,9 @@ impl HttpEngine {
             .tls_info(true)
             .pool_idle_timeout(Duration::from_secs(90))
             .user_agent(self.config.user_agent.clone());
+        if let Some(jars) = &self.session_cookies {
+            b = b.cookie_provider(jars[usize::from(verify_tls)].clone());
+        }
         if !self.config.use_system_proxy {
             b = b.no_proxy();
         }
@@ -166,7 +213,7 @@ impl HttpEngine {
         loop {
             let host = url.host_str().unwrap_or_default().to_string();
             let recorder = Recorder::default();
-            let builder = build_request(&client, &method, &url, &headers, &body);
+            let builder = build_request(&client, &method, &url, &headers, &body)?;
             let sent_at = Instant::now();
             let send = probe::observe(recorder.clone(), builder.send());
             let resp = match tokio::time::timeout_at(deadline, send).await {
@@ -329,17 +376,24 @@ fn build_request(
     url: &Url,
     headers: &[oxide_core::ResolvedHeader],
     body: &SendBody,
-) -> reqwest::RequestBuilder {
+) -> Result<reqwest::RequestBuilder, HttpError> {
     let m = reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
     let mut b = client.request(m, url.clone());
     for h in headers {
+        // The form builder supplies the boundary and length for the encoded parts.
+        if matches!(body, SendBody::Multipart(_))
+            && (h.name.eq_ignore_ascii_case("content-type")
+                || h.name.eq_ignore_ascii_case("content-length"))
+        {
+            continue;
+        }
         b = b.header(h.name.as_str(), h.value.as_str());
     }
     let has = |name: &str| headers.iter().any(|h| h.name.eq_ignore_ascii_case(name));
     if !has("accept") {
         b = b.header(reqwest::header::ACCEPT, "*/*");
     }
-    match body {
+    Ok(match body {
         SendBody::None => b,
         SendBody::Bytes {
             content,
@@ -353,28 +407,41 @@ fn build_request(
         SendBody::Multipart(parts) => {
             let mut form = reqwest::multipart::Form::new();
             for p in parts {
-                form = match p {
-                    SendPart::Text { name, value } => form.text(name.clone(), value.clone()),
+                let (name, part, content_type) = match p {
+                    SendPart::Text {
+                        name,
+                        value,
+                        content_type,
+                    } => (
+                        name,
+                        reqwest::multipart::Part::text(value.clone()),
+                        content_type,
+                    ),
                     SendPart::File {
                         name,
                         file_name,
                         content,
-                        mime,
-                    } => {
-                        let part = reqwest::multipart::Part::bytes(content.clone())
-                            .file_name(file_name.clone());
-                        let part = match part.mime_str(mime) {
-                            Ok(p) => p,
-                            Err(_) => reqwest::multipart::Part::bytes(content.clone())
-                                .file_name(file_name.clone()),
-                        };
-                        form.part(name.clone(), part)
-                    }
+                        content_type,
+                    } => (
+                        name,
+                        reqwest::multipart::Part::bytes(content.clone())
+                            .file_name(file_name.clone()),
+                        content_type,
+                    ),
                 };
+                let part = if content_type.is_empty() {
+                    part
+                } else {
+                    part.mime_str(content_type).map_err(|_| {
+                        HttpError::new(FailureKind::Other, Phase::Prepare, "Invalid multipart content type")
+                            .hint(format!("Enter a MIME type such as application/json in multipart field {name:?}."))
+                    })?
+                };
+                form = form.part(name.clone(), part);
             }
             b.multipart(form)
         }
-    }
+    })
 }
 
 enum BodyError {

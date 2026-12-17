@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use oxide_core::{
-    Auth, RequestSettings, RequestSpec, ResolvedBody, ResolvedHeader, ResolvedOAuth2,
+    Auth, OAuth2Grant, RequestSettings, RequestSpec, ResolvedBody, ResolvedHeader, ResolvedOAuth2,
     ResolvedRequest, Variables, resolve_oauth2, resolve_with_token,
 };
 use serde_json::Value;
@@ -129,6 +129,7 @@ impl TokenCache {
 enum Grant<'a> {
     Configured,
     Refresh(&'a str),
+    Code { code: &'a str, verifier: &'a str },
 }
 
 impl HttpEngine {
@@ -140,10 +141,38 @@ impl HttpEngine {
         cache: &TokenCache,
         cancel: CancellationToken,
     ) -> Result<AccessToken, HttpError> {
+        if cfg.grant == OAuth2Grant::AuthorizationCodePkce {
+            return Err(rejected(
+                "Browser login required".into(),
+                "Open the authentication settings and choose Sign in with browser.".into(),
+            ));
+        }
         let token = self
             .token_request(cfg, Grant::Configured, settings, cancel)
             .await?;
         cache.put(cfg.cache_key(), token.clone());
+        Ok(token)
+    }
+
+    pub async fn exchange_browser_code(
+        &self,
+        cfg: &ResolvedOAuth2,
+        code: &str,
+        verifier: &str,
+        cache: &TokenCache,
+        cancel: CancellationToken,
+    ) -> Result<AccessToken, HttpError> {
+        let token = self
+            .token_request(
+                cfg,
+                Grant::Code { code, verifier },
+                &RequestSettings::default(),
+                cancel.clone(),
+            )
+            .await?;
+        if !cancel.is_cancelled() {
+            cache.put(cfg.cache_key(), token.clone());
+        }
         Ok(token)
     }
 
@@ -202,6 +231,25 @@ impl HttpEngine {
         if resp.status != 401 || !cached {
             return Ok(resp);
         }
+        if cfg.grant == OAuth2Grant::AuthorizationCodePkce {
+            let key = cfg.cache_key();
+            let refresh = cache.refresh_token(&key);
+            cache.remove(&key);
+            let Some(refresh) = refresh else {
+                return Ok(resp);
+            };
+            let mut token = self
+                .token_request(
+                    &cfg,
+                    Grant::Refresh(&refresh),
+                    &spec.settings,
+                    cancel.clone(),
+                )
+                .await?;
+            token.refresh_token.get_or_insert(refresh);
+            cache.put(key, token.clone());
+            return self.send_with(spec, vars, &token.value, cancel).await;
+        }
         cache.remove(&cfg.cache_key());
         let token = self
             .fetch_token(&cfg, &spec.settings, cache, cancel.clone())
@@ -228,12 +276,37 @@ impl HttpEngine {
         settings: &RequestSettings,
         cancel: CancellationToken,
     ) -> Result<AccessToken, HttpError> {
-        let (mut form, auth_header) = cfg.token_request();
-        if let Grant::Refresh(refresh) = grant {
-            // Keep client credentials sent in the body; replace the grant fields.
-            form.retain(|(k, _)| matches!(k.as_str(), "client_id" | "client_secret" | "scope"));
-            form.insert(0, ("grant_type".into(), "refresh_token".into()));
-            form.insert(1, ("refresh_token".into(), refresh.to_string()));
+        let (mut form, mut auth_header) = cfg.token_request();
+        let browser = cfg.grant == OAuth2Grant::AuthorizationCodePkce;
+        if browser && cfg.client_secret.is_empty() {
+            auth_header = None;
+            if !form.iter().any(|(name, _)| name == "client_id") {
+                form.push(("client_id".into(), cfg.client_id.clone()));
+            }
+        }
+        match grant {
+            Grant::Refresh(refresh) => {
+                form.retain(|(k, _)| matches!(k.as_str(), "client_id" | "client_secret" | "scope"));
+                form.insert(0, ("grant_type".into(), "refresh_token".into()));
+                form.insert(1, ("refresh_token".into(), refresh.to_string()));
+            }
+            Grant::Code { code, verifier } => {
+                form.retain(|(k, _)| {
+                    !matches!(k.as_str(), "code" | "code_verifier" | "redirect_uri")
+                });
+                let redirect = cfg.redirect_url.as_ref().ok_or_else(|| {
+                    rejected(
+                        "Invalid browser login".into(),
+                        "The redirect URL is missing.".into(),
+                    )
+                })?;
+                form.extend([
+                    ("code".into(), code.into()),
+                    ("code_verifier".into(), verifier.into()),
+                    ("redirect_uri".into(), redirect.to_string()),
+                ]);
+            }
+            Grant::Configured => {}
         }
         let body = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(form.iter().map(|(k, v)| (k, v)))
@@ -262,7 +335,7 @@ impl HttpEngine {
             },
             settings: RequestSettings {
                 // 307/308 keep the body; credentials are never sent to another origin.
-                follow_redirects: true,
+                follow_redirects: !browser,
                 max_body_bytes: 1024 * 1024,
                 ..settings.clone()
             },
@@ -278,7 +351,17 @@ impl HttpEngine {
             }
             e
         })?;
-        parse_token_response(&resp, cfg)
+        let parsed = parse_token_response(&resp, cfg);
+        if browser {
+            parsed.map_err(|_| {
+                rejected(
+                    format!("Token exchange rejected ({})", resp.status),
+                    "Check the OAuth provider, redirect URL and client settings.".into(),
+                )
+            })
+        } else {
+            parsed
+        }
     }
 }
 
@@ -380,6 +463,9 @@ fn parse_token_response(
         ("invalid_client", _) => e
             .hint("Check the client ID and client secret.")
             .hint("Some servers expect the client credentials in the request body instead of a Basic header (or the other way round): change \"Client authentication\"."),
+        ("invalid_grant", _) if cfg.grant == OAuth2Grant::ClientCredentials => e.hint(
+            "Check the client ID, secret and client authentication setting with your API provider.",
+        ),
         ("invalid_grant", _) => e.hint(
             "The username/password (or refresh token) was not accepted. Check the values in the variables or environment.",
         ),

@@ -17,6 +17,25 @@ pub struct Settings {
     /// Theme chosen by the user; `None` follows the OS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<ThemeChoice>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open_tabs: Vec<SessionTab>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_tab: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub comparison_tabs: Vec<usize>,
+    /// Older sessions used the presence of comparison tabs to select the view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comparison_open: Option<bool>,
+    pub sidebar_hidden: bool,
+    pub inspector_open: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTab {
+    pub collection_id: String,
+    pub request_id: String,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +77,15 @@ mod tests {
             active_environment: Some("abc".into()),
             stacked_layout: true,
             theme: Some(ThemeChoice::Dark),
+            open_tabs: vec![SessionTab {
+                collection_id: "collection".into(),
+                request_id: "request".into(),
+                pinned: true,
+            }],
+            active_tab: Some(0),
+            comparison_tabs: vec![0],
+            comparison_open: Some(false),
+            ..Default::default()
         };
         s.save(dir.path()).unwrap();
         assert_eq!(Settings::load(dir.path()), s);

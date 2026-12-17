@@ -615,7 +615,15 @@ impl FileStore {
                         write_toml(
                             &ex_path,
                             &ExamplesFile {
-                                example: r.examples.clone(),
+                                example: r
+                                    .examples
+                                    .iter()
+                                    .cloned()
+                                    .map(|mut example| {
+                                        example.redact_secrets();
+                                        example
+                                    })
+                                    .collect(),
                             },
                             "# Saved example responses (documentation; never sent).\n",
                         )?;

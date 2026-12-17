@@ -44,6 +44,7 @@ async fn spawn_server(other_origin: Option<SocketAddr>) -> SocketAddr {
                 get(|| async { axum::Json(serde_json::json!({"ok": true, "n": [1, 2, 3]})) }),
             )
             .route("/echo", any(echo))
+            .route("/account/echo", any(echo))
             .route(
                 "/slow",
                 get(|| async {
@@ -88,6 +89,86 @@ async fn spawn_server(other_origin: Option<SocketAddr>) -> SocketAddr {
 
 fn get_req(url: String) -> RequestSpec {
     RequestSpec::new(Method::Get, url)
+}
+
+#[tokio::test]
+async fn session_cookie_survives_redirects_and_stays_with_its_origin() {
+    let foreign = spawn_server(None).await;
+    let app = Router::new()
+        .route(
+            "/login",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [
+                        (header::LOCATION, "/account/me"),
+                        (
+                            header::SET_COOKIE,
+                            "session=fixture; Path=/account; HttpOnly",
+                        ),
+                    ],
+                )
+            }),
+        )
+        .route(
+            "/account/me",
+            get(|headers: HeaderMap| async move {
+                if headers
+                    .get(header::COOKIE)
+                    .is_some_and(|value| value == "session=fixture")
+                {
+                    StatusCode::OK
+                } else {
+                    StatusCode::UNAUTHORIZED
+                }
+            }),
+        )
+        .route("/echo", get(echo))
+        .route(
+            "/account/cross",
+            get(move || async move {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, format!("http://{foreign}/account/echo"))],
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let session = HttpEngine::with_session_cookies(EngineConfig {
+        use_system_proxy: false,
+        ..EngineConfig::default()
+    });
+    let send = async |path: &str| {
+        session
+            .send(
+                &get_req(format!("http://{addr}{path}")),
+                &Variables::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+    };
+    assert_eq!(send("/login").await.status, 200);
+    assert_eq!(send("/account/me").await.status, 200);
+    for path in ["/echo", "/account/cross"] {
+        let response = send(path).await;
+        let echoed: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert!(echoed["headers"]["cookie"].is_null());
+    }
+    let stateless = engine()
+        .send(
+            &get_req(format!("http://{addr}/login")),
+            &Variables::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stateless.status, 401);
+    session.clear_session_cookies();
+    assert_eq!(send("/account/me").await.status, 401);
 }
 
 #[tokio::test]

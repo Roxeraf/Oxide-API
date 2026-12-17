@@ -37,7 +37,20 @@ Output never contains secret values unless `--show-secrets` is given.
 (versions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05) over stdio, or over
 Streamable HTTP with `--http`.
 
-Tools:
+### Set up from Oxide
+
+Open **MCP** in the Oxide toolbar. Oxide checks the bundled local server. Choose
+**Connect** next to Claude Desktop or Claude Code, then restart that client. The
+Claude Code entry applies to your user profile across projects. The connection
+uses the same saved workspace as Oxide and allows GET, HEAD and OPTIONS.
+**Disconnect** removes the matching entry. Oxide keeps other client settings
+and leaves existing, different Oxide entries available for review.
+
+The client starts Oxide's server locally when it needs it. Reconnect in the
+client after changes to saved collections or environments so its server
+reloads the workspace from disk.
+
+### Available tools
 
 | Tool | What it does |
 |------|--------------|
@@ -51,20 +64,32 @@ Tools:
 | `recent_history` | Recently sent requests |
 | `save_request` | Create or change a saved request (only with `--allow-edits`) |
 
-### Claude Code
+### Manual setup for Claude Code
+
+`--read-only` allows GET, HEAD and OPTIONS. The client can inspect the
+library and send those requests with Oxide's saved authentication.
 
 ```bash
-claude mcp add oxide -- oxide mcp
+claude mcp add --transport stdio oxide -- oxide mcp --read-only
 ```
 
-### Claude Desktop
+With the Windows installer that includes the CLI, register its full path from
+PowerShell. If you did not use the default install directory, adjust the path.
+
+```powershell
+$oxide = Join-Path $env:LOCALAPPDATA 'Programs\Oxide API\oxide.exe'
+claude mcp add --transport stdio oxide -- $oxide mcp --read-only
+claude mcp list
+```
+
+### Manual setup for Claude Desktop
 
 In `claude_desktop_config.json` (Settings → Developer → Edit Config):
 
 ```json
 {
   "mcpServers": {
-    "oxide": { "command": "/full/path/to/oxide", "args": ["mcp"] }
+    "oxide": { "command": "/full/path/to/oxide", "args": ["mcp", "--read-only"] }
   }
 }
 ```

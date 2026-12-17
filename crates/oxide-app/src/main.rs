@@ -8,13 +8,21 @@ extern crate gpui_kit as gpui;
 
 mod auth_editor;
 mod dialogs;
+mod inspector;
 mod json_tree_view;
+mod kv_table;
 mod large_text;
+mod mcp_panel;
+mod mcp_setup;
+mod multipart_editor;
 mod request_panel;
 mod request_tab;
+mod response_compare;
 mod response_panel;
+mod search;
 mod sidebar;
 mod style;
+mod workflow_panel;
 mod workspace;
 
 use std::sync::Arc;
@@ -29,9 +37,13 @@ actions!(
         CancelRequest,
         ToggleTheme,
         FocusUrl,
+        SearchRequests,
+        SwitchTab,
         SaveRequest,
         NewTab,
         CloseTab,
+        NextTab,
+        PreviousTab,
         Quit
     ]
 );
@@ -61,7 +73,7 @@ fn main() {
         .expect("failed to start network runtime");
     let services = Services {
         runtime: runtime.handle().clone(),
-        engine: Arc::new(oxide_http::HttpEngine::new(
+        engine: Arc::new(oxide_http::HttpEngine::with_session_cookies(
             oxide_http::EngineConfig::default(),
         )),
         tokens: Arc::new(oxide_http::TokenCache::new()),
@@ -135,9 +147,13 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(send, SendRequest, None),
         KeyBinding::new("escape", CancelRequest, Some("Workspace")),
         KeyBinding::new(url, FocusUrl, None),
+        KeyBinding::new(key!("k"), SearchRequests, Some("Workspace")),
+        KeyBinding::new(key!("shift-k"), SwitchTab, Some("Workspace")),
         KeyBinding::new(key!("s"), SaveRequest, None),
         KeyBinding::new(key!("t"), NewTab, None),
         KeyBinding::new(key!("w"), CloseTab, None),
+        KeyBinding::new("ctrl-tab", NextTab, Some("Workspace")),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, Some("Workspace")),
         KeyBinding::new(key!("q"), Quit, None),
     ]);
 }

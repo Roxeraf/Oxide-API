@@ -59,6 +59,16 @@ pub struct HistoryEntry {
     pub redacted: Vec<String>,
 }
 
+/// Search metadata from the sanitized history record.
+pub struct HistorySummary {
+    pub id: i64,
+    pub at_ms: i64,
+    pub method: String,
+    pub url: String,
+    pub status: Option<u16>,
+    pub environment: Option<String>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum HistoryError {
     #[error("history database: {0}")]
@@ -220,6 +230,25 @@ impl History {
         Ok(out)
     }
 
+    /// Returns metadata for all retained entries without loading request bodies.
+    pub fn summaries(&self) -> Result<Vec<HistorySummary>, HistoryError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, at_ms, method, url, status, environment FROM history ORDER BY at_ms DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(HistorySummary {
+                id: row.get(0)?,
+                at_ms: row.get(1)?,
+                method: row.get(2)?,
+                url: row.get(3)?,
+                status: row.get(4)?,
+                environment: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn get(&self, id: i64) -> Result<Option<HistoryEntry>, HistoryError> {
         let conn = self.conn.lock().unwrap();
         let row = conn
@@ -370,6 +399,16 @@ mod tests {
         assert_eq!(got.spec.body, Body::Json("{\"a\":1}".into()));
         assert_eq!(got.outcome, ok(201));
 
+        let summaries = h.summaries().unwrap();
+        assert_eq!(summaries.len(), 1);
+        let summary = &summaries[0];
+        assert_eq!(summary.id, e.id);
+        assert_eq!(summary.at_ms, e.at_ms);
+        assert_eq!(summary.method, "POST");
+        assert_eq!(summary.url, e.spec.url);
+        assert_eq!(summary.status, Some(201));
+        assert_eq!(summary.environment.as_deref(), Some("Staging"));
+
         // Nothing secret anywhere in the database file contents.
         let conn = h.conn.lock().unwrap();
         let all: String = conn
@@ -428,6 +467,16 @@ mod tests {
         let e = e.unwrap();
         assert_eq!(e.redacted, vec!["body"]);
         assert_eq!(h.len().unwrap(), 3);
+        let summaries = h.summaries().unwrap();
+        assert_eq!(summaries[0].id, e.id);
+        assert_eq!(summaries[0].status, None);
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|row| row.url.as_str())
+                .collect::<Vec<_>>(),
+            ["https://a.test/big", "https://a.test/3", "https://a.test/2"]
+        );
         let list = h.list(10, None).unwrap();
         let urls: Vec<&str> = list.iter().map(|e| e.spec.url.as_str()).collect();
         assert_eq!(

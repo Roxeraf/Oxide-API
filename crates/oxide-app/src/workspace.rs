@@ -4,18 +4,22 @@
 //! history). Disk and credential-store work runs on the background executor;
 //! the UI thread only applies results.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, IndexPath, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::InputState,
+    menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
     resizable::{h_resizable, resizable_panel},
+    scroll::ScrollableElement as _,
     select::{Select, SelectEvent, SelectState},
+    tab::{Tab, TabBar},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -26,8 +30,8 @@ use oxide_storage::{FileStore, History, HistoryEntry, HistoryLimits, KeyringStor
 
 use crate::request_tab::{Origin, RequestTab, TabEvent};
 use crate::{
-    CancelRequest, CloseTab, FocusUrl, NewTab, Quit, SaveRequest, SendRequest, Services,
-    ToggleTheme, style,
+    CancelRequest, CloseTab, FocusUrl, NewTab, NextTab, PreviousTab, Quit, SaveRequest,
+    SearchRequests, SendRequest, Services, SwitchTab, ToggleTheme, style,
 };
 
 pub const NO_ENVIRONMENT: &str = "No environment";
@@ -39,6 +43,7 @@ pub enum Destination {
     New(String),
 }
 const HISTORY_SHOWN: u32 = 300;
+const MAX_COMPARED_REQUESTS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SidebarMode {
@@ -51,7 +56,15 @@ pub struct Workspace {
     focus: FocusHandle,
     pub(crate) tabs: Vec<Entity<RequestTab>>,
     pub(crate) active: usize,
+    comparison_tabs: Vec<Entity<RequestTab>>,
+    show_comparison: bool,
     vertical: bool,
+    compact: bool,
+    show_sidebar: bool,
+    show_inspector: bool,
+    tab_scroll: ScrollHandle,
+    pinned_scroll: ScrollHandle,
+    comparison_scroll: ScrollHandle,
     theme: Option<oxide_storage::ThemeChoice>,
     pub(crate) collections: Vec<Collection>,
     pub(crate) environments: Vec<Environment>,
@@ -60,6 +73,8 @@ pub struct Workspace {
     pub(crate) files: Option<Arc<FileStore>>,
     pub(crate) history: Option<Arc<History>>,
     pub(crate) history_items: Vec<HistoryEntry>,
+    snapshots: VecDeque<(i64, crate::response_compare::Snapshot)>,
+    reference: Option<i64>,
     pub(crate) sidebar_mode: SidebarMode,
     /// Files from outside are being dragged over the window.
     file_drag: bool,
@@ -161,11 +176,19 @@ impl Workspace {
                         .iter()
                         .find(|e| e.name == name.as_ref())
                         .map(|e| e.id.clone());
+                    this.refresh_variable_previews(cx);
                     this.save_settings(cx);
                     cx.notify();
                 },
             ),
             cx.observe(&filter, |_, _, cx| cx.notify()),
+            cx.observe_window_bounds(window, |this, window, cx| {
+                let compact = window.viewport_size().width < style::STACKED_BREAKPOINT;
+                if this.compact != compact {
+                    this.compact = compact;
+                    this.set_vertical(this.vertical, cx);
+                }
+            }),
         ];
 
         let mut this = Self {
@@ -173,7 +196,15 @@ impl Workspace {
             focus: cx.focus_handle(),
             tabs: Vec::new(),
             active: 0,
+            comparison_tabs: Vec::new(),
+            show_comparison: false,
             vertical: false,
+            compact: window.viewport_size().width < style::STACKED_BREAKPOINT,
+            show_sidebar: true,
+            show_inspector: false,
+            tab_scroll: ScrollHandle::new(),
+            pinned_scroll: ScrollHandle::new(),
+            comparison_scroll: ScrollHandle::new(),
             theme: None,
             collections: Vec::new(),
             environments: Vec::new(),
@@ -182,6 +213,8 @@ impl Workspace {
             files: None,
             history: None,
             history_items: Vec::new(),
+            snapshots: VecDeque::new(),
+            reference: None,
             sidebar_mode: SidebarMode::Collections,
             file_drag: false,
             filter,
@@ -223,7 +256,6 @@ impl Workspace {
     }
 
     fn apply_loaded(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
-        self.loading = false;
         self.files = Some(loaded.files);
         self.history = loaded.history;
         self.collections = loaded.collections;
@@ -242,6 +274,59 @@ impl Workspace {
             style::set_theme(choice == oxide_storage::ThemeChoice::Dark, window, cx);
         }
         self.refresh_env_select(window, cx);
+        self.show_sidebar = !loaded.settings.sidebar_hidden;
+        self.show_inspector = loaded.settings.inspector_open;
+        if self.tabs.len() == 1
+            && self.tabs[0].read(cx).origin.is_none()
+            && !self.tabs[0].read(cx).dirty
+        {
+            let mut active = None;
+            let mut comparison = Vec::new();
+            for (index, saved) in loaded.settings.open_tabs.into_iter().enumerate() {
+                let origin = Origin {
+                    collection_id: saved.collection_id,
+                    request_id: saved.request_id,
+                };
+                if !self.open_origin(&origin, window, cx) {
+                    continue;
+                }
+                if let Some(tab) = self.active_tab() {
+                    tab.update(cx, |tab, cx| {
+                        tab.pinned = saved.pinned;
+                        cx.notify();
+                    });
+                }
+                if Some(index) == loaded.settings.active_tab {
+                    active = Some(self.active);
+                }
+                if let Some(position) = loaded
+                    .settings
+                    .comparison_tabs
+                    .iter()
+                    .position(|saved| *saved == index)
+                    && let Some(tab) = self.active_tab().cloned()
+                {
+                    comparison.push((position, tab));
+                }
+            }
+            self.tab_scroll.scroll_to_item(0);
+            self.pinned_scroll.scroll_to_item(0);
+            if let Some(index) = active {
+                self.activate(index, window, cx);
+            }
+            comparison.sort_by_key(|(position, _)| *position);
+            self.comparison_tabs = comparison
+                .into_iter()
+                .map(|(_, tab)| tab)
+                .take(MAX_COMPARED_REQUESTS)
+                .collect();
+            self.show_comparison = loaded
+                .settings
+                .comparison_open
+                .unwrap_or(!self.comparison_tabs.is_empty());
+            self.set_vertical(self.vertical, cx);
+        }
+        self.loading = false;
         if !loaded.notes.is_empty() {
             self.notify_lines(
                 "Some files could not be read completely",
@@ -297,10 +382,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Entity<RequestTab> {
         let services = self.services.clone();
-        let vertical = self.vertical;
+        let vertical = self.vertical || self.compact;
         let tab = cx.new(|cx| {
             let mut t = RequestTab::new(services, window, cx);
-            t.set_vertical(vertical, cx);
+            t.set_layout(vertical, false, cx);
             t
         });
         {
@@ -331,7 +416,16 @@ impl Workspace {
                     spec,
                     outcome,
                     origin,
-                } => this.record_history((**spec).clone(), outcome.clone(), origin.clone(), cx),
+                    environment,
+                    snapshot,
+                } => this.record_history(
+                    (**spec).clone(),
+                    outcome.clone(),
+                    origin.clone(),
+                    environment.clone(),
+                    snapshot.clone(),
+                    cx,
+                ),
             },
         );
         self._subscriptions.push(sub);
@@ -346,11 +440,54 @@ impl Workspace {
     }
 
     pub(crate) fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ix < self.tabs.len() {
-            self.active = ix;
-            let tab = self.tabs[ix].clone();
-            RequestTab::focus_url(&tab, window, cx);
-            cx.notify();
+        let Some(tab) = self.tabs.get(ix).cloned() else {
+            return;
+        };
+        self.active = ix;
+        self.reveal_active_tab(cx);
+        if self.show_comparison {
+            self.show_comparison = false;
+            self.set_vertical(self.vertical, cx);
+        }
+        RequestTab::focus_url(&tab, window, cx);
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    fn reveal_active_tab(&self, cx: &App) {
+        let pinned = self
+            .tabs
+            .iter()
+            .take_while(|tab| tab.read(cx).pinned)
+            .count();
+        if self.active < pinned {
+            self.pinned_scroll.scroll_to_item(self.active);
+        } else {
+            self.tab_scroll.scroll_to_item(self.active - pinned);
+        }
+    }
+
+    fn command_tab_index(&self, window: &Window, cx: &App) -> Option<usize> {
+        if !self.show_comparison {
+            return self.active_tab().map(|_| self.active);
+        }
+        let tab = self
+            .comparison_tabs
+            .iter()
+            .find(|tab| tab.read(cx).contains_focus(window, cx))
+            .or_else(|| {
+                self.active_tab()
+                    .filter(|tab| self.comparison_tabs.contains(tab))
+            })
+            .or_else(|| self.comparison_tabs.first())?;
+        self.tabs.iter().position(|candidate| candidate == tab)
+    }
+
+    fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.tabs.len();
+        if count > 1 {
+            let step = if forward { 1 } else { count - 1 };
+            self.activate((self.active + step) % count, window, cx);
         }
     }
 
@@ -415,6 +552,7 @@ impl Workspace {
             return;
         }
         let tab = self.tabs.remove(ix);
+        self.comparison_tabs.retain(|candidate| *candidate != tab);
         tab.update(cx, |t, cx| t.cancel(cx));
         if self.tabs.is_empty() {
             self.new_tab(window, cx);
@@ -422,7 +560,13 @@ impl Workspace {
         if self.active >= self.tabs.len() || self.active > ix {
             self.active = self.active.saturating_sub(1).min(self.tabs.len() - 1);
         }
-        self.activate(self.active, window, cx);
+        if self.show_comparison {
+            self.reveal_active_tab(cx);
+            self.set_vertical(self.vertical, cx);
+            self.save_settings(cx);
+        } else {
+            self.activate(self.active, window, cx);
+        }
     }
 
     /// Opens a request in a tab: focuses its tab if already open, reuses an
@@ -457,8 +601,259 @@ impl Workspace {
         };
         tab.update(cx, |t, cx| t.load(name, spec, origin, window, cx));
         self.refresh_tab_context(&tab, cx);
-        self.active = self.tabs.iter().position(|t| *t == tab).unwrap_or(0);
+        if let Some(ix) = self.tabs.iter().position(|t| *t == tab) {
+            self.activate(ix, window, cx);
+        }
         cx.notify();
+    }
+
+    pub(crate) fn open_origin(
+        &mut self,
+        origin: &Origin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let request = self
+            .collections
+            .iter()
+            .find(|collection| collection.id == origin.collection_id)
+            .and_then(|collection| {
+                collection
+                    .find_request(&origin.request_id)
+                    .and_then(|path| collection.item(&path))
+            });
+        let Some(Item::Request(request)) = request else {
+            return false;
+        };
+        let request = request.clone();
+        self.open_request(
+            &request.name,
+            &request.spec,
+            Some(origin.clone()),
+            window,
+            cx,
+        );
+        true
+    }
+
+    fn toggle_pin(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_tab().cloned();
+        let tab = self.tabs.remove(ix);
+        tab.update(cx, |tab, cx| {
+            tab.pinned = !tab.pinned;
+            cx.notify();
+        });
+        let boundary = self
+            .tabs
+            .iter()
+            .take_while(|tab| tab.read(cx).pinned)
+            .count();
+        self.tabs.insert(boundary, tab);
+        if let Some(active) = active {
+            self.active = self.tabs.iter().position(|tab| *tab == active).unwrap_or(0);
+        }
+        self.reveal_active_tab(cx);
+        self.save_settings(cx);
+        window.refresh();
+        cx.notify();
+    }
+
+    pub(crate) fn comparison_contains(&self, tab: &Entity<RequestTab>) -> bool {
+        self.comparison_tabs.contains(tab)
+    }
+
+    pub(crate) fn compare_tab(
+        &mut self,
+        previous: Option<Entity<RequestTab>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.comparison_tabs.is_empty() {
+            self.comparison_tabs.extend(previous);
+        }
+        if let Some(active) = self.active_tab().cloned() {
+            self.add_to_comparison(active, window, cx);
+        }
+    }
+
+    pub(crate) fn add_to_comparison(
+        &mut self,
+        tab: Entity<RequestTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.tabs.contains(&tab) {
+            return;
+        }
+        if !self.comparison_contains(&tab) {
+            if self.comparison_tabs.len() == MAX_COMPARED_REQUESTS {
+                self.toast(
+                    "Remove a request before adding another to the comparison.",
+                    window,
+                    cx,
+                );
+            } else {
+                self.comparison_tabs.push(tab);
+            }
+        }
+        self.set_comparison_view(true, cx);
+    }
+
+    fn set_comparison_view(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.show_comparison = show;
+        self.set_vertical(self.vertical, cx);
+        self.save_settings(cx);
+    }
+
+    fn render_view_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        TabBar::new("workspace-view")
+            .small()
+            .segmented()
+            .selected_index(usize::from(self.show_comparison))
+            .child(Tab::new().label("Request"))
+            .child(Tab::new().label(if self.comparison_tabs.is_empty() {
+                "Compare".into()
+            } else {
+                format!("Compare ({})", self.comparison_tabs.len())
+            }))
+            .on_click(cx.listener(|this, index: &usize, window, cx| {
+                let show = *index == 1;
+                if show && this.comparison_tabs.is_empty() {
+                    this.comparison_tabs.extend(this.active_tab().cloned());
+                }
+                this.set_comparison_view(show, cx);
+                if !show && let Some(tab) = this.active_tab() {
+                    RequestTab::focus_url(tab, window, cx);
+                }
+            }))
+    }
+
+    fn render_comparison(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let len = self.comparison_tabs.len();
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .flex_wrap()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(div().text_sm().child("Compare requests"))
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("add-comparison")
+                            .small()
+                            .icon(IconName::Plus)
+                            .label("Add request")
+                            .disabled(
+                                len >= MAX_COMPARED_REQUESTS
+                                    || self.tabs.iter().all(|tab| self.comparison_contains(tab)),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                crate::search::open_comparison_picker(this, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("run-comparison")
+                            .small()
+                            .primary()
+                            .label(format!("Send all ({len})"))
+                            .disabled(len == 0)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let indices: Vec<_> = this
+                                    .comparison_tabs
+                                    .iter()
+                                    .filter_map(|tab| {
+                                        this.tabs.iter().position(|candidate| candidate == tab)
+                                    })
+                                    .collect();
+                                for index in indices {
+                                    this.send_tab(index, window, cx);
+                                }
+                            })),
+                    ),
+            )
+            .when(len == 0, |view| {
+                view.child(
+                    div()
+                        .p_3()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("Add requests from your open tabs to compare them side by side."),
+                )
+            })
+            .child(
+                h_flex()
+                    .id("comparison-panes")
+                    .overflow_x_scroll()
+                    .track_scroll(&self.comparison_scroll)
+                    .min_h_0()
+                    .flex_1()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .children(self.comparison_tabs.iter().map(|tab| {
+                        let name = tab.read(cx).name.clone();
+                        let open_tab = tab.clone();
+                        let remove_tab = tab.clone();
+                        v_flex()
+                            .h_full()
+                            .flex_1()
+                            .min_w(px(280.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .rounded(style::CONTROL_RADIUS)
+                            .child(
+                                h_flex()
+                                    .px_2()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(name),
+                                    )
+                                    .child(
+                                        Button::new(("open-comparison-request", tab.entity_id()))
+                                            .ghost()
+                                            .small()
+                                            .label("Open request")
+                                            .tooltip("Open this tab in the single-request view")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(index) = this
+                                                    .tabs
+                                                    .iter()
+                                                    .position(|tab| *tab == open_tab)
+                                                {
+                                                    this.activate(index, window, cx);
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("remove-comparison", tab.entity_id()))
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Close)
+                                            .accessibility_label("Remove from comparison")
+                                            .tooltip("Remove from comparison")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.comparison_tabs
+                                                    .retain(|candidate| *candidate != remove_tab);
+                                                this.set_vertical(this.vertical, cx);
+                                                this.save_settings(cx);
+                                            })),
+                                    ),
+                            )
+                            .child(div().flex_1().min_h_0().child(tab.clone()))
+                    }))
+                    .horizontal_scrollbar(&self.comparison_scroll),
+            )
     }
 
     /// Gives a tab its saved request's examples and the auth it inherits.
@@ -478,9 +873,44 @@ impl Workspace {
                 c.inherited_auth_source(parent),
             ))
         });
+        let source_settings: Option<crate::auth_editor::SourceSettings> = origin.map(|origin| {
+            let workspace = cx.weak_entity();
+            std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+                workspace
+                    .update(cx, |this, cx| {
+                        let Some(collection) = this
+                            .collections
+                            .iter()
+                            .find(|c| c.id == origin.collection_id)
+                        else {
+                            return;
+                        };
+                        let Some(request_path) = collection.find_request(&origin.request_id) else {
+                            return;
+                        };
+                        let Some((_, parent)) = request_path.split_last() else {
+                            return;
+                        };
+                        let path = collection.inherited_auth_source_path(parent);
+                        let cid = collection.id.clone();
+                        let target = if path.is_empty() {
+                            crate::sidebar::Target::Collection { cid }
+                        } else {
+                            crate::sidebar::Target::Folder {
+                                cid,
+                                path: path.to_vec(),
+                            }
+                        };
+                        crate::dialogs::item_settings(this, target, window, cx);
+                    })
+                    .ok();
+            }) as crate::auth_editor::SourceSettings
+        });
         tab.update(cx, |t, cx| match found {
-            Some((examples, auth, source)) => t.set_context(examples, auth, Some(source), cx),
-            None => t.set_context(Vec::new(), Auth::None, None, cx),
+            Some((examples, auth, source)) => {
+                t.set_context(examples, auth, Some(source), source_settings, cx)
+            }
+            None => t.set_context(Vec::new(), Auth::None, None, None, cx),
         });
     }
 
@@ -510,20 +940,13 @@ impl Workspace {
             return;
         };
         let vars = self.variables_for(tab.read(cx).origin.as_ref());
-        tab.update(cx, |t, cx| t.send(vars, window, cx));
+        let environment = self.active_environment().map(|env| env.name.clone());
+        tab.update(cx, |t, cx| t.send(vars, environment, window, cx));
     }
 
-    pub(crate) fn set_collection_variables(
-        &mut self,
-        cid: &str,
-        vars: Vec<oxide_core::collection::EnvVar>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(c) = self.collection_mut(cid) {
-            c.variables = vars;
-            self.persist_collection(cid, window, cx);
-            cx.notify();
+    pub(crate) fn refresh_variable_previews(&self, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            tab.update(cx, |tab, cx| tab.refresh_variables(cx));
         }
     }
 
@@ -532,23 +955,46 @@ impl Workspace {
         spec: RequestSpec,
         outcome: oxide_storage::Outcome,
         origin: Option<Origin>,
+        environment: Option<String>,
+        snapshot: Option<crate::response_compare::Snapshot>,
         cx: &mut Context<Self>,
     ) {
         let Some(history) = self.history.clone() else {
             return;
         };
-        let env = self.active_environment().map(|e| e.name.clone());
         let task = cx.background_spawn(async move {
-            let request_id = origin.map(|o| o.request_id);
-            if let Err(e) = history.record(&spec, env.as_deref(), request_id.as_deref(), outcome) {
-                tracing::warn!(error = %e, "history entry not recorded");
-            }
-            history.list(HISTORY_SHOWN, None).unwrap_or_default()
+            let request_id = origin.map(|origin| origin.request_id);
+            let id = match history.record(
+                &spec,
+                environment.as_deref(),
+                request_id.as_deref(),
+                outcome,
+            ) {
+                Ok(entry) => Some(entry.id),
+                Err(error) => {
+                    tracing::warn!(%error, "history entry not recorded");
+                    None
+                }
+            };
+            (id, history.list(HISTORY_SHOWN, None).unwrap_or_default())
         });
         cx.spawn(async move |this, cx| {
-            let items = task.await;
+            let (id, items) = task.await;
             this.update(cx, |this, cx| {
                 this.history_items = items;
+                if let Some((id, snapshot)) = id.zip(snapshot)
+                    && this.history_items.iter().any(|entry| entry.id == id)
+                {
+                    this.snapshots.push_back((id, snapshot));
+                    if this.snapshots.len() > 60 {
+                        let drop_index = this
+                            .snapshots
+                            .iter()
+                            .position(|(id, _)| Some(*id) != this.reference)
+                            .unwrap_or(0);
+                        this.snapshots.remove(drop_index);
+                    }
+                }
                 cx.notify();
             })
             .ok();
@@ -556,7 +1002,50 @@ impl Workspace {
         .detach();
     }
 
+    pub(crate) fn set_reference(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshots.iter().any(|(stored, _)| *stored == id) {
+            self.reference = Some(id);
+            self.toast(
+                "Response reference set. Use Compare in the toolbar.",
+                window,
+                cx,
+            );
+        } else {
+            self.toast(
+                "Text responses from the current session can be used as references.",
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn compare_response(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let reference = self
+            .snapshots
+            .iter()
+            .find(|(id, _)| Some(*id) == self.reference)
+            .map(|(_, snapshot)| snapshot.clone());
+        let current = self.active_tab().and_then(|tab| tab.read(cx).snapshot(cx));
+        match (reference, current) {
+            (Some(reference), Some(current)) => {
+                crate::response_compare::open(reference, current, window, cx)
+            }
+            (None, _) => self.toast("In History, choose Use response as reference.", window, cx),
+            (_, None) => self.toast(
+                "Send a request with a text response up to 256 KiB.",
+                window,
+                cx,
+            ),
+        }
+    }
+
     pub(crate) fn delete_history(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
+        self.snapshots
+            .retain(|(entry, _)| id.is_some_and(|id| *entry != id));
+        if id.is_none() || self.reference == id {
+            self.reference = None;
+        }
         let Some(history) = self.history.clone() else {
             return;
         };
@@ -670,6 +1159,7 @@ impl Workspace {
             let name = r.name.clone();
             self.persist_collection(&o.collection_id, window, cx);
             tab.update(cx, |t, cx| t.mark_saved(&name, o, cx));
+            self.save_settings(cx);
             cx.notify();
             return;
         }
@@ -712,13 +1202,14 @@ impl Workspace {
         self.sidebar_mode = SidebarMode::Collections;
         self.persist_collection(&collection_id, window, cx);
         tab.update(cx, |t, cx| t.mark_saved(&name, origin, cx));
+        self.save_settings(cx);
         cx.notify();
     }
 
     fn save_example(
         &mut self,
         tab: &Entity<RequestTab>,
-        example: Example,
+        mut example: Example,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -735,11 +1226,17 @@ impl Workspace {
         else {
             return;
         };
+        let redacted = example.redact_secrets();
         r.examples.push(example);
         let n = r.examples.len();
         self.persist_collection(&o.collection_id, window, cx);
         self.refresh_tab_context(tab, cx);
-        window.push_notification(Notification::info(format!("Saved as example {n}")), cx);
+        let message = if redacted == 0 {
+            format!("Saved as example {n}")
+        } else {
+            format!("Saved as example {n} · {redacted} credential value(s) redacted")
+        };
+        window.push_notification(Notification::info(message), cx);
         cx.notify();
     }
 
@@ -778,6 +1275,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.environments = envs;
+        self.refresh_variable_previews(cx);
         self.environments.sort_by_key(|e| e.name.to_lowercase());
         self.refresh_env_select(window, cx);
         cx.notify();
@@ -821,7 +1319,10 @@ impl Workspace {
     fn set_vertical(&mut self, vertical: bool, cx: &mut Context<Self>) {
         self.vertical = vertical;
         for t in &self.tabs {
-            t.update(cx, |t, cx| t.set_vertical(vertical, cx));
+            let comparing = self.show_comparison && self.comparison_contains(t);
+            t.update(cx, |t, cx| {
+                t.set_layout(vertical || self.compact || comparing, comparing, cx)
+            });
         }
         cx.notify();
     }
@@ -844,155 +1345,380 @@ impl Workspace {
         let Some(dir) = self.services.data_dir.clone() else {
             return;
         };
+        let mut active_tab = None;
+        let mut open_tabs = Vec::new();
+        let mut comparison_tabs = Vec::new();
+        for (index, entity) in self.tabs.iter().enumerate() {
+            let tab = entity.read(cx);
+            let Some(origin) = tab.origin.as_ref() else {
+                continue;
+            };
+            if index == self.active {
+                active_tab = Some(open_tabs.len());
+            }
+            if let Some(position) = self.comparison_tabs.iter().position(|pane| pane == entity) {
+                comparison_tabs.push((position, open_tabs.len()));
+            }
+            open_tabs.push(oxide_storage::settings::SessionTab {
+                collection_id: origin.collection_id.clone(),
+                request_id: origin.request_id.clone(),
+                pinned: tab.pinned,
+            });
+        }
+        comparison_tabs.sort_by_key(|(position, _)| *position);
         let settings = oxide_storage::Settings {
+            comparison_open: Some(self.show_comparison),
+            comparison_tabs: comparison_tabs
+                .into_iter()
+                .map(|(_, index)| index)
+                .collect(),
             active_environment: self.active_env.clone(),
             stacked_layout: self.vertical,
             theme: self.theme,
+            sidebar_hidden: !self.show_sidebar,
+            inspector_open: self.show_inspector,
+            open_tabs,
+            active_tab,
         };
-        cx.background_spawn(async move {
-            if let Err(e) = settings.save(&dir) {
-                tracing::warn!(error = %e, "settings not saved");
-            }
-        })
-        .detach();
+        // One small metadata file per workspace. Writes occur in UI order so
+        // a quick tab switch followed by quitting cannot restore stale tabs.
+        if let Err(e) = settings.save(&dir) {
+            tracing::warn!(error = %e, "settings not saved");
+        }
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let env_vars = self.active_environment().map(|e| e.vars.len());
+        let workspace = cx.weak_entity();
+        let sidebar_label = if self.show_sidebar {
+            "Hide sidebar"
+        } else {
+            "Show sidebar"
+        };
+        let theme_label = if theme.is_dark() {
+            "Use light theme"
+        } else {
+            "Use dark theme"
+        };
+        let stacked_label = if self.vertical {
+            "Prefer side by side"
+        } else {
+            "Prefer stacked"
+        };
+
         h_flex()
-            .h(px(36.))
+            .h(style::TOOLBAR_HEIGHT)
+            .flex_none()
             .px_3()
             .gap_2()
-            .text_xs()
-            .text_color(theme.muted_foreground)
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.title_bar)
             .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .child("Oxide API"),
+                Button::new("sidebar-toggle")
+                    .ghost()
+                    .small()
+                    .icon(IconName::PanelLeft)
+                    .accessibility_label(sidebar_label)
+                    .tooltip(sidebar_label)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_sidebar = !this.show_sidebar;
+                        this.save_settings(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(22.))
+                            .rounded(style::CONTROL_RADIUS)
+                            .bg(theme.primary)
+                            .text_color(theme.primary_foreground)
+                            .child(Icon::new(IconName::SquareTerminal).size(px(14.))),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Oxide API"),
+                    ),
             )
             .child(div().flex_1())
             .child(
-                div()
-                    .w(px(180.))
-                    .child(Select::new(&self.env_select).xsmall().menu_width(px(220.))),
+                Button::new("search-requests")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Search)
+                    .label("Search")
+                    .tooltip("Search requests (Ctrl+K)")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| crate::search::open(this, window, cx)),
+                    ),
             )
             .child(
-                Button::new("edit-envs")
-                    .ghost()
-                    .xsmall()
-                    .label("Environments…")
-                    .tooltip(match env_vars {
-                        Some(n) => format!("Edit environments ({n} variables active)"),
-                        None => "Edit environments".to_string(),
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        crate::dialogs::environments(this, window, cx)
-                    })),
+                h_flex()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .when(!self.compact, |element| element.child("Environment"))
+                    .child(
+                        div()
+                            .w(if self.compact { px(142.) } else { px(180.) })
+                            .child(Select::new(&self.env_select).small().menu_width(px(220.))),
+                    ),
             )
+            .child(self.render_view_selector(cx))
             .child(
-                Button::new("export-all")
+                Button::new("collection-inspector-toggle")
                     .ghost()
-                    .xsmall()
-                    .label("Export all…")
-                    .tooltip(
-                        "Export every collection and environment to a folder, in Postman format",
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        crate::dialogs::export_all(this, window, cx)
-                    })),
-            )
-            .child(
-                Button::new("layout")
-                    .ghost()
-                    .xsmall()
-                    .label(if self.vertical {
-                        "Side by side"
-                    } else {
-                        "Stacked"
-                    })
-                    .tooltip("Toggle request/response layout")
+                    .small()
+                    .label("Inspector")
+                    .tooltip("Show effective auth and variables")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let v = !this.vertical;
-                        this.set_vertical(v, cx);
+                        this.show_inspector = !this.show_inspector;
                         this.save_settings(cx);
+                        cx.notify();
                     })),
             )
             .child(
-                Button::new("theme")
+                Button::new("mcp-integrations")
                     .ghost()
-                    .xsmall()
-                    .label(if theme.is_dark() { "Light" } else { "Dark" })
-                    .tooltip("Toggle light/dark theme")
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx))),
+                    .small()
+                    .label("MCP")
+                    .tooltip("Connect an AI client")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        crate::mcp_panel::open(this.services.clone(), window, cx);
+                    })),
+            )
+            .child(
+                Button::new("workspace-actions")
+                    .ghost()
+                    .small()
+                    .label("Workspace")
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        let env = workspace.clone();
+                        let export = workspace.clone();
+                        let workflow = workspace.clone();
+                        let compare = workspace.clone();
+                        let layout = workspace.clone();
+                        let theme = workspace.clone();
+                        let cookies = workspace.clone();
+                        menu.item(PopupMenuItem::new("Manage environments…").on_click(
+                            move |_, window, cx| {
+                                env.update(cx, |this, cx| {
+                                    crate::dialogs::environments(this, window, cx)
+                                })
+                                .ok();
+                            },
+                        ))
+                        .item(
+                            PopupMenuItem::new("Export all…").on_click(move |_, window, cx| {
+                                export
+                                    .update(cx, |this, cx| {
+                                        crate::dialogs::export_all(this, window, cx)
+                                    })
+                                    .ok();
+                            }),
+                        )
+                        .item(PopupMenuItem::new("Response diff…").on_click(
+                            move |_, window, cx| {
+                                compare
+                                    .update(cx, |workspace, cx| {
+                                        workspace.compare_response(window, cx)
+                                    })
+                                    .ok();
+                            },
+                        ))
+                        .item(
+                            PopupMenuItem::new("Run workflow…").on_click(move |_, window, cx| {
+                                workflow
+                                    .update(cx, |workspace, cx| {
+                                        crate::workflow_panel::open(workspace, window, cx)
+                                    })
+                                    .ok();
+                            }),
+                        )
+                        .item(PopupMenuItem::new("Clear session cookies").on_click(
+                            move |_, window, cx| {
+                                cookies
+                                    .update(cx, |this, cx| {
+                                        this.services.engine.clear_session_cookies();
+                                        this.toast("Session cookies cleared", window, cx);
+                                    })
+                                    .ok();
+                            },
+                        ))
+                        .separator()
+                        .item(PopupMenuItem::new(stacked_label).on_click(move |_, _, cx| {
+                            layout
+                                .update(cx, |this, cx| {
+                                    this.set_vertical(!this.vertical, cx);
+                                    this.save_settings(cx);
+                                })
+                                .ok();
+                        }))
+                        .item(
+                            PopupMenuItem::new(theme_label).on_click(move |_, window, cx| {
+                                theme
+                                    .update(cx, |this, cx| this.toggle_theme(window, cx))
+                                    .ok();
+                            }),
+                        )
+                    }),
             )
     }
 
     fn render_tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
+        let pinned = self
+            .tabs
+            .iter()
+            .take_while(|tab| tab.read(cx).pinned)
+            .count();
+        let tab_element = |(ix, tab): (usize, &Entity<RequestTab>)| {
             let t = tab.read(cx);
             let method = t.method_label(cx);
             let active = ix == self.active;
-            let color = style::method_color(&method, cx);
+            let name = t.name.clone();
+            let comparing = self.comparison_contains(tab);
+            let state = match (active, t.dirty) {
+                (true, true) => ", active, unsaved",
+                (true, false) => ", active",
+                (false, true) => ", unsaved",
+                (false, false) => "",
+            };
             h_flex()
-                .id(("tab", ix))
+                .relative()
                 .h_full()
-                .pl_3()
-                .pr_1()
-                .gap_1p5()
-                .max_w(px(220.))
+                .w(if t.pinned { px(154.) } else { px(156.) })
+                .overflow_hidden()
                 .flex_none()
+                .pr_1()
                 .border_r_1()
                 .border_color(theme.border)
-                .text_xs()
-                .cursor_pointer()
+                .text_color(if active {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                })
                 .when(active, |el| {
-                    el.bg(theme.background).text_color(theme.foreground)
+                    el.bg(theme.background).child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.))
+                            .bg(theme.ring),
+                    )
                 })
-                .when(!active, |el| {
-                    el.text_color(theme.muted_foreground)
-                        .hover(|s| s.bg(theme.secondary_hover))
+                .when(self.show_comparison && comparing, |tab| {
+                    tab.child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.))
+                            .bg(theme.ring.opacity(0.65)),
+                    )
                 })
-                .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
                 .child(
-                    div()
-                        .text_color(color)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(method),
-                )
-                .child(
-                    div()
+                    Button::new(("tab", ix))
+                        .ghost()
+                        .small()
+                        .compact()
+                        .flex_1()
+                        .min_w_0()
                         .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(t.name.clone()),
+                        .tooltip(name.clone())
+                        .accessibility_label(format!(
+                            "{method} {name}{state}{}",
+                            if comparing { ", in comparison" } else { "" }
+                        ))
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .gap_1()
+                                .px_1()
+                                .child(div().flex_none().child(style::method_label(&method, cx)))
+                                .child(div().flex_1().min_w_0().truncate().child(name))
+                                .when(t.dirty, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_none()
+                                            .size(px(6.))
+                                            .rounded_full()
+                                            .bg(theme.warning),
+                                    )
+                                }),
+                        ),
                 )
-                .when(t.dirty, |el| {
-                    el.child(div().text_color(theme.warning).child("●"))
+                .when(t.origin.is_some() && (active || t.pinned), |el| {
+                    let pinned = t.pinned;
+                    el.child(
+                        Button::new(("pin-tab", ix))
+                            .ghost()
+                            .xsmall()
+                            .w(px(20.))
+                            .flex_none()
+                            .child(Icon::new(IconName::Pin).size(px(12.)))
+                            .accessibility_label(if pinned { "Unpin tab" } else { "Pin tab" })
+                            .tooltip(if pinned { "Unpin tab" } else { "Pin tab" })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_pin(ix, window, cx)
+                            })),
+                    )
                 })
                 .child(
                     Button::new(("close-tab", ix))
                         .ghost()
                         .xsmall()
-                        .label("×")
+                        .w(px(20.))
+                        .flex_none()
+                        .icon(IconName::Close)
+                        .accessibility_label(format!("Close {}", t.name))
                         .tooltip("Close tab")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close_tab(ix, window, cx);
-                        })),
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.close_tab(ix, window, cx)),
+                        ),
                 )
-        });
+        };
+        let new_tab_label = if cfg!(target_os = "macos") {
+            "New request (⌘T)"
+        } else {
+            "New request (Ctrl+T)"
+        };
         h_flex()
-            .h(px(32.))
+            .h(style::TAB_STRIP_HEIGHT)
             .flex_none()
-            .bg(theme.title_bar)
+            .bg(theme.sidebar)
             .border_b_1()
             .border_color(theme.border)
+            .when(pinned > 0, |row| {
+                row.child(
+                    h_flex()
+                        .id("pinned-tab-strip")
+                        .h_full()
+                        .max_w(px(316.))
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .track_scroll(&self.pinned_scroll)
+                        .border_r_1()
+                        .border_color(theme.border)
+                        .children(self.tabs.iter().enumerate().take(pinned).map(tab_element)),
+                )
+            })
             .child(
                 h_flex()
                     .id("tab-strip")
@@ -1000,18 +1726,31 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .overflow_x_scroll()
-                    .children(tabs),
+                    .track_scroll(&self.tab_scroll)
+                    .children(self.tabs.iter().enumerate().skip(pinned).map(tab_element)),
+            )
+            .child(
+                Button::new("open-tabs")
+                    .ghost()
+                    .small()
+                    .icon(IconName::List)
+                    .label(format!("Tabs ({})", self.tabs.len()))
+                    .tooltip(if cfg!(target_os = "macos") {
+                        "Find an open tab (⌘⇧K)"
+                    } else {
+                        "Find an open tab (Ctrl+Shift+K)"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        crate::search::open_tabs(this, window, cx)
+                    })),
             )
             .child(
                 Button::new("new-tab")
                     .ghost()
-                    .xsmall()
-                    .label("+")
-                    .tooltip(if cfg!(target_os = "macos") {
-                        "New request (⌘T)"
-                    } else {
-                        "New request (Ctrl+T)"
-                    })
+                    .small()
+                    .icon(IconName::Plus)
+                    .accessibility_label("New request")
+                    .tooltip(new_tab_label)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.new_tab(window, cx);
                         this.activate(this.tabs.len() - 1, window, cx);
@@ -1045,9 +1784,10 @@ fn drop_overlay(cx: &App) -> impl IntoElement {
                     .child("Drop to import"),
             )
             .child(
-                div().text_sm().text_color(theme.muted_foreground).child(
-                    "Postman collections (v2.0/v2.1) and environments, several files at once",
-                ),
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Postman exports and OpenAPI 3 specifications"),
             ),
     )
 }
@@ -1058,34 +1798,55 @@ impl Render for Workspace {
             // The drag left the window without a drop.
             self.file_drag = false;
         }
-        let sidebar = crate::sidebar::render(self, window, cx);
+        let sidebar_visible = self.show_sidebar && !(self.compact && self.show_inspector);
+        let sidebar = sidebar_visible.then(|| crate::sidebar::render(self, window, cx));
+        let inspector = self
+            .show_inspector
+            .then(|| crate::inspector::render(self, cx).into_any_element());
+        let content = if self.show_comparison {
+            self.render_comparison(cx).into_any_element()
+        } else {
+            div()
+                .size_full()
+                .children(self.active_tab().cloned())
+                .into_any_element()
+        };
         let main = v_flex()
             .size_full()
             .child(self.render_tab_strip(cx))
-            .when_some(self.active_tab().cloned(), |el, tab| {
-                el.child(div().flex_1().min_h_0().child(tab))
-            });
+            .child(div().flex_1().min_h_0().child(content));
         v_flex()
             .id("workspace")
             .key_context("Workspace")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &SendRequest, window, cx| {
-                let ix = this.active;
-                this.send_tab(ix, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &CancelRequest, _, cx| {
-                if let Some(t) = this.active_tab().cloned() {
-                    t.update(cx, |t, cx| t.cancel(cx));
+                if let Some(ix) = this.command_tab_index(window, cx) {
+                    this.send_tab(ix, window, cx);
                 }
+            }))
+            .on_action(cx.listener(|this, _: &CancelRequest, window, cx| {
+                if let Some(ix) = this.command_tab_index(window, cx) {
+                    this.tabs[ix].update(cx, |t, cx| t.cancel(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SearchRequests, window, cx| {
+                crate::search::open(this, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SwitchTab, window, cx| {
+                crate::search::open_tabs(this, window, cx)
             }))
             .on_action(cx.listener(|this, _: &FocusUrl, window, cx| {
-                if let Some(t) = this.active_tab() {
-                    RequestTab::focus_url(t, window, cx);
+                if let Some(ix) = this.command_tab_index(window, cx) {
+                    RequestTab::focus_url(&this.tabs[ix], window, cx);
                 }
             }))
-            .on_action(
-                cx.listener(|this, _: &SaveRequest, window, cx| this.save_active(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &SaveRequest, window, cx| {
+                if let Some(ix) = this.command_tab_index(window, cx) {
+                    this.active = ix;
+                    this.reveal_active_tab(cx);
+                    this.save_active(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {
                 this.new_tab(window, cx);
                 this.activate(this.tabs.len() - 1, window, cx);
@@ -1095,9 +1856,16 @@ impl Render for Workspace {
                     cx.quit();
                 }
             }))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| {
+                this.cycle_tab(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
+                this.cycle_tab(false, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                let ix = this.active;
-                this.close_tab(ix, window, cx);
+                if let Some(ix) = this.command_tab_index(window, cx) {
+                    this.close_tab(ix, window, cx);
+                }
             }))
             .on_action(
                 cx.listener(|this, _: &ToggleTheme, window, cx| this.toggle_theme(window, cx)),
@@ -1123,11 +1891,19 @@ impl Render for Workspace {
                     h_resizable("sidebar-split")
                         .child(
                             resizable_panel()
-                                .size(px(260.))
-                                .size_range(px(180.)..px(480.))
-                                .child(sidebar),
+                                .visible(sidebar_visible)
+                                .size(style::SIDEBAR_WIDTH)
+                                .size_range(style::SIDEBAR_MIN_WIDTH..style::SIDEBAR_MAX_WIDTH)
+                                .children(sidebar),
                         )
-                        .child(resizable_panel().child(main)),
+                        .child(
+                            resizable_panel().child(
+                                h_flex()
+                                    .size_full()
+                                    .child(div().min_w_0().flex_1().h_full().child(main))
+                                    .children(inspector),
+                            ),
+                        ),
                 ),
             )
             // Last, so it is painted above everything else.

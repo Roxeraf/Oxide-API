@@ -151,6 +151,8 @@ pub struct FormField {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub file: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_type: String,
 }
 
 impl FormField {
@@ -160,6 +162,7 @@ impl FormField {
             value: value.into(),
             enabled: true,
             file: false,
+            content_type: String::new(),
         }
     }
 
@@ -248,6 +251,7 @@ pub enum OAuth2Grant {
     ClientCredentials,
     /// Resource owner password credentials.
     Password,
+    AuthorizationCodePkce,
 }
 
 impl OAuth2Grant {
@@ -255,6 +259,7 @@ impl OAuth2Grant {
         match self {
             OAuth2Grant::ClientCredentials => "Client credentials",
             OAuth2Grant::Password => "Password credentials",
+            OAuth2Grant::AuthorizationCodePkce => "Browser login (PKCE)",
         }
     }
 }
@@ -295,6 +300,10 @@ pub struct OAuth2 {
     pub grant: OAuth2Grant,
     #[serde(default)]
     pub token_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub authorization_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub redirect_url: String,
     #[serde(default)]
     pub client_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -328,6 +337,8 @@ impl Default for OAuth2 {
         Self {
             grant: OAuth2Grant::default(),
             token_url: String::new(),
+            authorization_url: String::new(),
+            redirect_url: String::new(),
             client_id: String::new(),
             client_secret: String::new(),
             username: String::new(),
@@ -355,6 +366,9 @@ pub struct RequestSettings {
     pub verify_tls: bool,
     /// Bodies larger than this are truncated (and flagged) rather than kept in memory.
     pub max_body_bytes: u64,
+    /// Imported JSON response schemas keyed by response status or `default`.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub response_schemas: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for RequestSettings {
@@ -365,6 +379,7 @@ impl Default for RequestSettings {
             max_redirects: 10,
             verify_tls: true,
             max_body_bytes: 256 * 1024 * 1024,
+            response_schemas: Default::default(),
         }
     }
 }

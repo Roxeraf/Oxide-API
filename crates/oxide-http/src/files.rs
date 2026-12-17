@@ -26,12 +26,13 @@ pub(crate) enum SendPart {
     Text {
         name: String,
         value: String,
+        content_type: String,
     },
     File {
         name: String,
         file_name: String,
         content: Vec<u8>,
-        mime: &'static str,
+        content_type: String,
     },
 }
 
@@ -61,18 +62,31 @@ pub(crate) async fn prepare(body: &ResolvedBody) -> Result<SendBody, HttpError> 
             let mut out = Vec::with_capacity(parts.len());
             for p in parts {
                 out.push(match p {
-                    ResolvedPart::Text { name, value } => SendPart::Text {
+                    ResolvedPart::Text {
+                        name,
+                        value,
+                        content_type,
+                    } => SendPart::Text {
+                        content_type: content_type.clone(),
                         name: name.clone(),
                         value: value.clone(),
                     },
-                    ResolvedPart::File { name, path } => SendPart::File {
+                    ResolvedPart::File {
+                        name,
+                        path,
+                        content_type,
+                    } => SendPart::File {
                         name: name.clone(),
                         file_name: path
                             .file_name()
                             .map(|f| f.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "file".into()),
                         content: read(path).await?,
-                        mime: mime_for(path),
+                        content_type: if content_type.is_empty() {
+                            mime_for(path).into()
+                        } else {
+                            content_type.clone()
+                        },
                     },
                 });
             }

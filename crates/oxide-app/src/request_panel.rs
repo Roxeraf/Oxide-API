@@ -22,6 +22,8 @@ use oxide_core::{Auth, Body, FormField, KeyValue, RequestSettings, RequestSpec};
 
 use crate::Services;
 use crate::auth_editor::{AuthEdited, AuthEditor, VarsFn};
+use crate::kv_table::{KvTable, TableEdited};
+use crate::multipart_editor::{MultipartEdited, MultipartEditor};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -95,10 +97,14 @@ pub struct RequestPanel {
     /// Values of path variables no longer in the URL, restored if the name
     /// comes back while editing (not saved).
     path_stash: HashMap<String, String>,
-    params: Entity<EditorState>,
-    headers: Entity<EditorState>,
+    url_template: String,
+    vars: Option<VarsFn>,
+    params: Entity<KvTable>,
+    headers: Entity<KvTable>,
     body_mode: BodyMode,
     body: Entity<EditorState>,
+    multipart: Entity<MultipartEditor>,
+    file_picker_error: Option<SharedString>,
     /// Path of the file sent as the body in `Binary` mode.
     body_file: Entity<InputState>,
     auth: Entity<AuthEditor>,
@@ -130,18 +136,9 @@ pub struct RequestParts {
 
 impl RequestPanel {
     pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let headers = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("plaintext")
-                .placeholder(
-                    "Accept: application/json\n# X-Disabled: lines starting with # are skipped",
-                )
-        });
-        let params = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("plaintext")
-                .placeholder("page=1\n# limit=50  (lines starting with # are skipped)")
-        });
+        let headers = cx.new(|_| KvTable::new(true));
+        let params = cx.new(|_| KvTable::new(false));
+        let multipart = cx.new(|_| MultipartEditor::default());
         let body = cx.new(|cx| EditorState::new(window, cx).language("json"));
         let description = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -157,7 +154,16 @@ impl RequestPanel {
         let mut subscriptions = vec![cx.subscribe(&auth, |this, _, _: &AuthEdited, cx| {
             this.changed(cx);
         })];
-        for e in [&params, &headers, &body, &description] {
+        subscriptions.push(
+            cx.subscribe(&multipart, |this, _, _: &MultipartEdited, cx| {
+                this.changed(cx)
+            }),
+        );
+        for table in [&params, &headers] {
+            subscriptions
+                .push(cx.subscribe(table, |this, _, _: &TableEdited, cx| this.changed(cx)));
+        }
+        for e in [&body, &description] {
             subscriptions.push(cx.subscribe(e, |_, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.emit(Edited);
@@ -176,10 +182,14 @@ impl RequestPanel {
             section: Section::Params,
             path_vars: Vec::new(),
             path_stash: HashMap::new(),
+            url_template: String::new(),
+            vars: None,
             params,
             headers,
             body_mode: BodyMode::None,
             body,
+            multipart,
+            file_picker_error: None,
             body_file,
             auth,
             description,
@@ -194,10 +204,21 @@ impl RequestPanel {
     }
 
     pub fn set_vars(&mut self, vars: VarsFn, cx: &mut Context<Self>) {
-        self.auth.update(cx, |a, _| a.set_vars(vars));
+        self.auth.update(cx, |a, _| a.set_vars(vars.clone()));
+        self.vars = Some(vars);
+        cx.notify();
     }
 
     /// What `Inherit` auth resolves to, shown in the Auth section.
+    pub fn set_source_settings(
+        &mut self,
+        settings: Option<crate::auth_editor::SourceSettings>,
+        cx: &mut Context<Self>,
+    ) {
+        self.auth
+            .update(cx, |auth, cx| auth.set_source_settings(settings, cx));
+    }
+
     pub fn set_inherit_hint(&mut self, hint: Option<String>, cx: &mut Context<Self>) {
         self.auth.update(cx, |a, cx| a.set_inherit_hint(hint, cx));
     }
@@ -215,11 +236,8 @@ impl RequestPanel {
         let set = |e: &Entity<InputState>, v: &str, window: &mut Window, cx: &mut Context<Self>| {
             e.update(cx, |s, cx| s.set_value(v.to_string(), window, cx));
         };
-        let set_editor =
-            |e: &Entity<EditorState>, v: String, window: &mut Window, cx: &mut Context<Self>| {
-                e.update(cx, |s, cx| s.set_value(v, window, cx));
-            };
-        set_editor(&self.params, kv_lines(&spec.query, "="), window, cx);
+        self.params
+            .update(cx, |table, cx| table.load(&spec.query, window, cx));
         self.path_vars.clear();
         self.path_stash = spec
             .path_vars
@@ -227,14 +245,23 @@ impl RequestPanel {
             .map(|kv| (kv.name.clone(), kv.value.clone()))
             .collect();
         self.sync_path_vars(&spec.url, window, cx);
-        set_editor(&self.headers, kv_lines(&spec.headers, ": "), window, cx);
+        self.headers
+            .update(cx, |table, cx| table.load(&spec.headers, window, cx));
+        self.multipart.update(cx, |editor, cx| {
+            let parts = match &spec.body {
+                Body::Multipart(parts) => &parts[..],
+                _ => &[],
+            };
+            editor.load(parts, window, cx);
+        });
+        self.file_picker_error = None;
         let (mode, text) = match &spec.body {
             Body::None => (BodyMode::None, String::new()),
             Body::Json(t) => (BodyMode::Json, t.clone()),
             Body::Xml(t) => (BodyMode::Xml, t.clone()),
             Body::Text(t) => (BodyMode::Text, t.clone()),
             Body::FormUrlEncoded(kv) => (BodyMode::Form, kv_lines(kv, "=")),
-            Body::Multipart(fields) => (BodyMode::Multipart, form_lines(fields)),
+            Body::Multipart(_) => (BodyMode::Multipart, String::new()),
             Body::Binary(_) => (BodyMode::Binary, String::new()),
         };
         let file = match &spec.body {
@@ -279,6 +306,8 @@ impl RequestPanel {
     /// Keeps one value input per `:name` in `url` (no `Edited` event: the URL
     /// change that caused this already marks the request as edited).
     pub fn sync_path_vars(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.url_template = url.to_owned();
+        cx.notify();
         let names = oxide_core::resolve::path_variable_names(url);
         if names
             .iter()
@@ -299,9 +328,9 @@ impl RequestPanel {
                     .placeholder("Value or {{variable}}")
                     .default_value(value)
             });
-            let subscription = cx.subscribe(&input, |_, _, ev: &InputEvent, cx| {
+            let subscription = cx.subscribe(&input, |this, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
-                    cx.emit(Edited);
+                    this.changed(cx);
                 }
             });
             self.path_vars.push(PathVar {
@@ -324,9 +353,8 @@ impl RequestPanel {
 
     /// Collects the panel's fields, validating what can be validated locally.
     pub fn parts(&self, cx: &App) -> Result<RequestParts, String> {
-        let query = parse_kv_lines(&self.params.read(cx).value(), "Parameter")?;
-        let headers = oxide_core::model::parse_header_lines(&self.headers.read(cx).value())
-            .map_err(|e| e.to_string())?;
+        let query = self.params.read(cx).entries(cx)?;
+        let headers = self.headers.read(cx).entries(cx)?;
         let text = self.body.read(cx).value().to_string();
         let body = match self.body_mode {
             BodyMode::None => Body::None,
@@ -334,7 +362,7 @@ impl RequestPanel {
             BodyMode::Xml => Body::Xml(text),
             BodyMode::Text => Body::Text(text),
             BodyMode::Form => Body::FormUrlEncoded(parse_kv_lines(&text, "Form")?),
-            BodyMode::Multipart => Body::Multipart(parse_form_lines(&text)?),
+            BodyMode::Multipart => Body::Multipart(self.multipart.read(cx).fields(cx)?),
             BodyMode::Binary => Body::Binary(self.body_file.read(cx).value().trim().to_string()),
         };
         let val = |e: &Entity<InputState>| e.read(cx).value().to_string();
@@ -351,11 +379,7 @@ impl RequestPanel {
             verify_tls: self.verify_tls,
             ..self.base_settings.clone()
         };
-        let path_vars = self
-            .path_vars
-            .iter()
-            .map(|p| KeyValue::new(p.name.to_string(), p.input.read(cx).value().to_string()))
-            .collect();
+        let path_vars = self.path_values(cx);
         Ok(RequestParts {
             description: self.description.read(cx).value().to_string(),
             path_vars,
@@ -374,63 +398,94 @@ impl RequestPanel {
         self.changed(cx);
     }
 
-    fn render_lines(editor: &Entity<EditorState>, hint: &'static str, cx: &App) -> AnyElement {
-        v_flex()
-            .size_full()
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(hint),
-            )
-            .child(div().flex_1().min_h_0().child(Editor::new(editor).h_full()))
-            .into_any_element()
+    pub fn path_count(&self) -> usize {
+        self.path_vars.len()
+    }
+
+    pub fn open_paths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.section = Section::Params;
+        if let Some(path) = self.path_vars.first() {
+            let input = path.input.clone();
+            window.defer(cx, move |window, cx| {
+                input.update(cx, |field, cx| field.focus(window, cx))
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_variables(&mut self, cx: &mut Context<Self>) {
+        self.auth.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    fn path_values(&self, cx: &App) -> Vec<KeyValue> {
+        self.path_vars
+            .iter()
+            .map(|p| KeyValue::new(p.name.to_string(), p.input.read(cx).value().to_string()))
+            .collect()
     }
 
     fn render_params(&self, cx: &mut Context<Self>) -> AnyElement {
-        let lines = Self::render_lines(
-            &self.params,
-            "Query parameters, one per line: name=value. Appended to the URL's own query.",
-            cx,
-        );
-        if self.path_vars.is_empty() {
-            return lines;
-        }
-        let muted = cx.theme().muted_foreground;
-        v_flex()
-            .size_full()
-            .child(
-                v_flex()
-                    .flex_none()
-                    .px_3()
-                    .pt_1()
-                    .pb_2()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div().text_xs().text_color(muted).child(
-                            "Path variables, filled into the URL's :name segments (encoded).",
-                        ),
+        let theme = cx.theme().clone();
+        let has_paths = !self.path_vars.is_empty();
+        let preview = has_paths.then(|| {
+            use oxide_core::ResolveError;
+            let vars = self.vars.as_ref().map(|vars| vars(cx)).unwrap_or_default();
+            let query = self.params.read(cx).entries(cx);
+            let result = query
+                .map_err(|_| "Fix the highlighted query row.".into())
+                .and_then(|query| {
+                    oxide_core::resolve::preview_url(
+                        &self.url_template,
+                        &self.path_values(cx),
+                        &query,
+                        &vars,
                     )
-                    .children(self.path_vars.iter().map(|p| {
-                        h_flex()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .w(px(110.))
-                                    .text_sm()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(format!(":{}", p.name)),
-                            )
-                            .child(div().w(px(360.)).child(Input::new(&p.input).small()))
-                    })),
-            )
-            .child(div().flex_1().min_h_0().child(lines))
+                    .map_err(|error| match error {
+                        ResolveError::MissingPathVariables(_) => {
+                            "Fill the required path variables.".into()
+                        }
+                        ResolveError::Unresolved(names) => names.to_string(),
+                        _ => "Enter a valid request URL.".into(),
+                    })
+                });
+            match result {
+                Ok(url) => (url, theme.foreground),
+                Err(message) => (message, theme.warning),
+            }
+        });
+        v_flex().size_full()
+            .child(v_flex().id("path-variable-area").max_h(px(216.)).overflow_y_scroll()
+                .flex_none().px_3().py_2().gap_1().border_b_1().border_color(theme.border)
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Path variables"))
+                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                    if has_paths {
+                        "Values replace :name or {name} in the URL path. Use {{variable}} for a collection or environment value."
+                    } else {
+                        "Add /:orderId or /{orderId} to the URL to create a path variable here."
+                    }))
+                .children(self.path_vars.iter().map(|p| {
+                    let marker = if self.url_template.contains(&format!("{{{}}}", p.name)) {
+                        format!("{{{}}}", p.name)
+                    } else {
+                        format!(":{}", p.name)
+                    };
+                    h_flex().gap_2()
+                        .child(div().w(px(100.)).text_sm().font_family(theme.mono_font_family.clone())
+                            .truncate().child(marker))
+                        .child(div().flex_1().min_w_0().child(Input::new(&p.input).small()
+                            .aria_label(format!("Value for {}", p.name))))
+                        .when(p.input.read(cx).value().trim().is_empty(), |row| {
+                            row.child(div().text_xs().text_color(theme.warning).child("Required"))
+                        })
+                }))
+                .when_some(preview, |pane, (message, color)| {
+                    pane.child(v_flex().gap_1().p_2().rounded(crate::style::CONTROL_RADIUS)
+                        .bg(theme.title_bar).child(div().text_xs().text_color(theme.muted_foreground).child("Resolved URL"))
+                        .child(div().text_xs().font_family(theme.mono_font_family.clone()).text_color(color)
+                            .child(message)))
+                }))
+            .child(div().flex_1().min_h_0().child(self.params.clone()))
             .into_any_element()
     }
 
@@ -441,6 +496,9 @@ impl RequestPanel {
             .child(
                 h_flex().px_2().py_1().child(
                     TabBar::new("body-mode")
+                        .min_w_0()
+                        .flex_1()
+                        .menu(true)
                         .segmented()
                         .xsmall()
                         .selected_index(
@@ -456,11 +514,36 @@ impl RequestPanel {
                 ),
             )
             .child(match self.body_mode {
-                BodyMode::None => div()
+                BodyMode::None => v_flex()
                     .p_3()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("This request has no body.")
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child("This request has no body."),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                Button::new("start-multipart")
+                                    .small()
+                                    .label("Add attachments")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_body_mode(BodyMode::Multipart, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("start-binary")
+                                    .small()
+                                    .label("Send a raw file")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_body_mode(BodyMode::Binary, cx)
+                                    })),
+                            ),
+                    )
                     .into_any_element(),
                 BodyMode::Binary => v_flex()
                     .p_3()
@@ -478,22 +561,25 @@ impl RequestPanel {
                                     })),
                             ),
                     )
+                    .when_some(self.file_picker_error.clone(), |element, error| {
+                        element.child(div().text_xs().text_color(cx.theme().warning).child(error))
+                    })
                     .child(div().text_xs().text_color(muted).child(
                         "The file is read when the request is sent. Content-Type follows the file \
                          extension unless set in Headers.",
                     ))
                     .into_any_element(),
-                BodyMode::Form | BodyMode::Multipart => v_flex()
+                BodyMode::Multipart => self.multipart.clone().into_any_element(),
+                BodyMode::Form => v_flex()
                     .flex_1()
                     .min_h_0()
-                    .child(div().px_3().text_xs().text_color(muted).child(
-                        if self.body_mode == BodyMode::Multipart {
-                            "One field per line: name=value, or name=@/path/to/file for a file. \
-                             Start a text value with \\@ to send a literal @."
-                        } else {
-                            "One field per line: name=value."
-                        },
-                    ))
+                    .child(
+                        div()
+                            .px_3()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("One field per line: name=value."),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -518,17 +604,40 @@ impl RequestPanel {
             prompt: Some("Choose".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(p) = paths.first()
-            {
-                let p = p.display().to_string();
-                this.update_in(cx, |this, window, cx| {
-                    this.body_file
-                        .update(cx, |s, cx| s.set_value(p, window, cx));
-                    this.changed(cx);
-                })
-                .ok();
-            }
+            let result = rx.await;
+            this.update_in(cx, |this, window, cx| {
+                if this.body_mode != BodyMode::Binary {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        let Some(path) = paths.into_iter().next() else {
+                            return;
+                        };
+                        match path.into_os_string().into_string() {
+                            Ok(path) => {
+                                this.file_picker_error = None;
+                                this.body_file
+                                    .update(cx, |s, cx| s.set_value(path, window, cx));
+                                this.changed(cx);
+                            }
+                            Err(_) => {
+                                this.file_picker_error = Some(
+                                    "The selected file path could not be represented as text."
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
+                    Ok(Err(_)) => {
+                        this.file_picker_error =
+                            Some("The file picker is unavailable. Enter a local path.".into())
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
@@ -664,7 +773,7 @@ impl RequestPanel {
 }
 
 /// `name=value` lines; empty lines are skipped, `#` lines are disabled entries.
-fn parse_kv_lines(text: &str, what: &str) -> Result<Vec<KeyValue>, String> {
+pub(crate) fn parse_kv_lines(text: &str, what: &str) -> Result<Vec<KeyValue>, String> {
     let mut out = Vec::new();
     for (ix, line) in text.lines().enumerate() {
         let trimmed = line.trim();
@@ -689,7 +798,7 @@ fn parse_kv_lines(text: &str, what: &str) -> Result<Vec<KeyValue>, String> {
 }
 
 /// Multipart lines: `name=value`, `name=@path` for files, `name=\@text` for a literal `@`.
-fn parse_form_lines(text: &str) -> Result<Vec<FormField>, String> {
+pub(crate) fn parse_form_lines(text: &str) -> Result<Vec<FormField>, String> {
     Ok(parse_kv_lines(text, "Multipart")?
         .into_iter()
         .map(|kv| {
@@ -706,6 +815,7 @@ fn parse_form_lines(text: &str) -> Result<Vec<FormField>, String> {
         .collect())
 }
 
+#[cfg(test)]
 fn form_lines(fields: &[FormField]) -> String {
     let list: Vec<KeyValue> = fields
         .iter()
@@ -744,9 +854,7 @@ impl Render for RequestPanel {
         let tab_ix = self.section as usize;
         let content = match self.section {
             Section::Params => self.render_params(cx),
-            Section::Headers => {
-                Self::render_lines(&self.headers, "One header per line: Name: value", cx)
-            }
+            Section::Headers => self.headers.clone().into_any_element(),
             Section::Body => self.render_body(cx),
             Section::Auth => self.auth.clone().into_any_element(),
             Section::Settings => self.render_settings(cx),
@@ -765,7 +873,7 @@ impl Render for RequestPanel {
         };
         v_flex()
             .size_full()
-            .bg(cx.theme().background)
+            .bg(crate::style::editor_surface(cx))
             .child(
                 h_flex()
                     .px_2()
@@ -774,6 +882,9 @@ impl Render for RequestPanel {
                     .border_color(border)
                     .child(
                         TabBar::new("request-tabs")
+                            .min_w_0()
+                            .flex_1()
+                            .menu(true)
                             .underline()
                             .xsmall()
                             .selected_index(tab_ix)

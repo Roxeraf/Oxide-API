@@ -271,9 +271,22 @@ async fn binary_and_multipart_file_bodies() {
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&r.body), "image/jpeg\nJPEGDATA");
 
+    let second = dir.path().join("note.txt");
+    std::fs::write(&second, b"SECOND-FILE").unwrap();
+    spec.headers.push(oxide_core::KeyValue::new(
+        "Content-Type",
+        "multipart/form-data",
+    ));
     spec.body = Body::Multipart(vec![
-        FormField::text("note", "hi"),
+        FormField {
+            content_type: "application/json".into(),
+            ..FormField::text("note", "{}")
+        },
         FormField::file("image", file.display().to_string()),
+        FormField {
+            content_type: "text/csv".into(),
+            ..FormField::file("image", second.display().to_string())
+        },
     ]);
     let r = engine()
         .send(&spec, &Variables::new(), CancellationToken::new())
@@ -284,6 +297,11 @@ async fn binary_and_multipart_file_bodies() {
     assert!(text.contains("filename=\"photo.jpg\""), "{text}");
     assert!(text.contains("Content-Type: image/jpeg"), "{text}");
     assert!(text.contains("JPEGDATA"), "{text}");
+    assert!(text.contains("filename=\"note.txt\""), "{text}");
+    assert!(text.contains("SECOND-FILE"), "{text}");
+    assert!(text.contains("Content-Type: application/json"), "{text}");
+    assert!(text.contains("Content-Type: text/csv"), "{text}");
+    assert_eq!(text.matches("name=\"image\"").count(), 2);
 
     spec.body = Body::Binary(dir.path().join("missing.bin").display().to_string());
     let e = engine()

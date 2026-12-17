@@ -79,7 +79,15 @@ enum Command {
         #[arg(long, short, default_value_t = 20)]
         limit: u32,
     },
-    /// Import Postman collections and environments (JSON).
+    /// Execute a declarative saved-request workflow.
+    Workflow {
+        file: PathBuf,
+        #[arg(long, short)]
+        env: Option<String>,
+        #[arg(long)]
+        allow_production_writes: bool,
+    },
+    /// Import Postman collections and environments (JSON) or OpenAPI 3.
     Import {
         #[arg(required = true)]
         files: Vec<PathBuf>,
@@ -410,6 +418,50 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 );
             }
         }
+        Command::Workflow {
+            file,
+            env,
+            allow_production_writes,
+        } => {
+            let source = std::fs::read_to_string(&file).map_err(|error| error.to_string())?;
+            let workflow = oxide_core::workflow::Workflow::parse(&source)?;
+            let environment = lib.environment(env.as_deref())?;
+            let collections = lib.collections();
+            let plan = workflow.prepare(&collections, environment.as_ref())?;
+            let trusted = guard::trusted_hosts(&collections, environment.as_ref());
+            let policy = Policy {
+                read_only: false,
+                allow_production_writes,
+            };
+            let context = ctx(lib, policy.clone(), true);
+            let result = oxide_http::workflow::run(
+                plan,
+                &context.engine,
+                &context.tokens,
+                oxide_http::CancellationToken::new(),
+                |step, vars| {
+                    let collection = collections.iter().find(|c| c.id == step.collection_id);
+                    policy.check_write(&step.spec, collection, environment.as_ref())?;
+                    guard::check_destination(&step.spec, vars, &trusted)
+                },
+            )
+            .await;
+            for step in result.steps {
+                let status = step
+                    .status
+                    .map_or_else(|| "—".into(), |status| status.to_string());
+                let _ = writeln!(
+                    out,
+                    "{} / {} · {} · {}",
+                    step.collection, step.request, status, step.detail
+                );
+            }
+            return Ok(if result.passed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            });
+        }
         Command::Import { files } => {
             let mut failed = false;
             for f in files {
@@ -498,9 +550,30 @@ fn folder_path(c: &oxide_core::collection::Collection, path: &str) -> Result<Vec
 fn import_one(lib: &Library, path: &std::path::Path) -> Result<Vec<String>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut lines = Vec::new();
-    match oxide_core::postman::import_collection(&text) {
-        Ok(imp) => {
-            let name = imp.collection.name.clone();
+    let openapi = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
+        || serde_json::from_str::<serde_json::Value>(&text)
+            .is_ok_and(|value| value.get("openapi").is_some());
+    let imported = if openapi {
+        Ok(oxide_core::openapi::import(&text)?)
+    } else {
+        oxide_core::postman::import_collection(&text)
+    };
+    match imported {
+        Ok(mut imp) => {
+            let name = oxide_core::postman::import_copy_name(
+                &imp.collection.name,
+                lib.collections().iter().map(|c| c.name.as_str()),
+            );
+            if name != imp.collection.name {
+                lines.push(format!(
+                    "  {} already exists. Importing as {name}.",
+                    imp.collection.name
+                ));
+                imp.collection.name.clone_from(&name);
+            }
             let count = imp.collection.request_count();
             for n in lib.save_collection(imp.collection)? {
                 lines.push(format!("  note: {n}"));
@@ -515,9 +588,24 @@ fn import_one(lib: &Library, path: &std::path::Path) -> Result<Vec<String>, Stri
             }));
         }
         Err(PostmanError::NotACollection) => {
-            let env = oxide_core::postman::import_environment(&text).map_err(|_| {
+            let mut env = oxide_core::postman::import_environment(&text).map_err(|_| {
                 "neither a Postman collection nor a Postman environment".to_string()
             })?;
+            let name = oxide_core::postman::import_copy_name(
+                &env.name,
+                lib.files
+                    .load_environments()
+                    .0
+                    .iter()
+                    .map(|e| e.name.as_str()),
+            );
+            if name != env.name {
+                lines.push(format!(
+                    "  {} already exists. Importing as {name}.",
+                    env.name
+                ));
+                env.name = name;
+            }
             let notes = lib
                 .files
                 .save_environment(&env)

@@ -14,7 +14,7 @@ responses, understand *why* a request failed) and aims to do it exceptionally we
 
 - Native desktop window (GPUI), light and dark theme, side-by-side or stacked layout
 - GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and custom methods
-- Query and path parameters (`/orders/:id`), headers, JSON/XML/Text/Form/multipart/file body, timeout, redirects, TLS verification toggle
+- [Query and path parameters, headers, and request attachments](docs/REQUESTS.md), timeout, redirects, TLS verification toggle
 - Auth: Bearer, Basic, API key and OAuth 2.0 (password and client credentials, token cached and refreshed),
   set on the collection or a folder and inherited by requests, like in Postman
 - Real HTTP via reqwest + rustls with the OS trust store
@@ -25,7 +25,9 @@ responses, understand *why* a request failed) and aims to do it exceptionally we
 - Failure diagnosis: which phase failed (DNS, TCP, TLS, …), why, and what to check
 - Request tabs; collections and folders saved as plain TOML files (one file per request, Git-friendly)
 - Environments and collection variables (`{{base_url}}`); secrets only in the OS credential store, never in files
-- History (SQLite) with retention limits; secrets stripped before storing
+- Workspace search (Ctrl+K), pinned saved tabs, session restoration, collection inspector and parallel request panes
+- History (SQLite) with retention limits and session-local response comparisons
+- OpenAPI 3 JSON/YAML import with response shape checks, OAuth 2.0 browser login with PKCE, and [request workflows](docs/WORKFLOWS.md) in the app and CLI
 - Import Postman collections (v2.0/v2.1) and environments by drag & drop or dialog, with a report of what was not
   imported (scripts are never imported or run); documentation and saved example responses come along
 - Export collections, folders or everything to Postman format without credentials; cURL import and copy as cURL

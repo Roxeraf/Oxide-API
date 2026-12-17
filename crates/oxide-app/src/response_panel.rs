@@ -5,11 +5,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, EditorState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     tab::{Tab, TabBar},
     v_flex,
 };
@@ -46,6 +48,7 @@ pub struct PreparedBody {
     pub format_note: Option<String>,
     pub raw_index: Option<Arc<IndexedText>>,
     pub pretty_index: Option<Arc<IndexedText>>,
+    pub schema_notes: Option<Vec<String>>,
 }
 
 impl PreparedBody {
@@ -63,6 +66,7 @@ impl PreparedBody {
             format_note: None,
             raw_index: None,
             pretty_index: None,
+            schema_notes: None,
         };
         if kind == BodyKind::Binary {
             prepared.original = Some(Arc::new(body));
@@ -194,6 +198,20 @@ pub struct ResponsePanel {
 impl EventEmitter<SaveAsExample> for ResponsePanel {}
 
 impl ResponsePanel {
+    pub fn snapshot(&self) -> Option<crate::response_compare::Snapshot> {
+        let State::Done(done) = &self.state else {
+            return None;
+        };
+        if done.example.is_some() || done.resp.body_truncated || done.body.size > 256 * 1024 {
+            return None;
+        }
+        Some(crate::response_compare::Snapshot {
+            body: done.body.raw.clone()?,
+            status: done.resp.status,
+            duration: done.resp.timing.total,
+        })
+    }
+
     /// Shows a saved example as if it were a response (nothing is sent).
     pub fn show_example(&mut self, e: &Example, window: &mut Window, cx: &mut Context<Self>) {
         let mut resp = HttpResponse {
@@ -546,28 +564,54 @@ impl ResponsePanel {
                 if r.body_truncated {
                     size.push_str(" (truncated)");
                 }
+                let content_type = r
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                    .and_then(|(_, value)| value.split(';').next())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned);
+                let response = cx.weak_entity();
                 row.child(
                     div()
+                        .flex_none()
                         .text_color(style::status_color(r.status, cx))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(format!("{} {}", r.status, r.reason.unwrap_or(""))),
                 )
                 .child(
-                    div()
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .gap_2()
                         .text_color(muted)
-                        .child(format::human_duration(r.timing.total)),
+                        .child(
+                            div()
+                                .flex_none()
+                                .child(format::human_duration(r.timing.total)),
+                        )
+                        .child(div().flex_none().child(size))
+                        .when(!r.redirects.is_empty(), |el| {
+                            el.child(div().flex_none().child(format!(
+                                "{} redirect{}",
+                                r.redirects.len(),
+                                if r.redirects.len() == 1 { "" } else { "s" }
+                            )))
+                        })
+                        .when_some(content_type, |el, mime| {
+                            el.child(div().min_w_0().truncate().child(mime))
+                        }),
                 )
-                .child(div().text_color(muted).child(size))
-                .when(!r.redirects.is_empty(), |el| {
-                    el.child(div().text_color(muted).child(format!(
-                        "{} redirect{}",
-                        r.redirects.len(),
-                        if r.redirects.len() == 1 { "" } else { "s" }
-                    )))
-                })
-                .child(div().flex_1())
-                .when_some(self.notice.clone(), |el, n| {
-                    el.child(div().text_xs().text_color(muted).child(n))
+                .when_some(self.notice.clone(), |el, notice| {
+                    el.child(
+                        div()
+                            .max_w(px(86.))
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(notice),
+                    )
                 })
                 .child(
                     Button::new("copy-body")
@@ -578,23 +622,32 @@ impl ResponsePanel {
                         .on_click(cx.listener(|this, _, _, cx| this.copy_body(cx))),
                 )
                 .child(
-                    Button::new("save-body")
+                    Button::new("response-actions")
                         .ghost()
-                        .xsmall()
-                        .label("Save…")
-                        .on_click(cx.listener(|this, _, window, cx| this.save_body(window, cx))),
-                )
-                .child(
-                    Button::new("save-example")
-                        .ghost()
-                        .xsmall()
-                        .label("Save as example")
-                        .tooltip("Keep this response as a saved example of the request (documentation, exported to Postman)")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(e) = this.as_example() {
-                                cx.emit(SaveAsExample(e));
-                            }
-                        })),
+                        .small()
+                        .icon(IconName::Ellipsis)
+                        .accessibility_label("Response actions")
+                        .tooltip("Response actions")
+                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                            let save = response.clone();
+                            let example = response.clone();
+                            menu.item(PopupMenuItem::new("Save response…").on_click(
+                                move |_, window, cx| {
+                                    save.update(cx, |this, cx| this.save_body(window, cx)).ok();
+                                },
+                            ))
+                            .item(
+                                PopupMenuItem::new("Save as example").on_click(move |_, _, cx| {
+                                    example
+                                        .update(cx, |this, cx| {
+                                            if let Some(example) = this.as_example() {
+                                                cx.emit(SaveAsExample(example));
+                                            }
+                                        })
+                                        .ok();
+                                }),
+                            )
+                        }),
                 )
                 .into_any_element()
             }
@@ -623,6 +676,9 @@ impl ResponsePanel {
             .border_color(border)
             .child(
                 TabBar::new("response-tabs")
+                    .flex_1()
+                    .min_w_0()
+                    .menu(true)
                     .underline()
                     .xsmall()
                     .selected_index(tab_ix)
@@ -640,10 +696,10 @@ impl ResponsePanel {
                         }
                     })),
             )
-            .child(div().flex_1())
             .when(d.tab == ResponseTab::Body && d.body.raw.is_some(), |el| {
                 el.child(
                     TabBar::new("body-mode")
+                        .flex_none()
                         .segmented()
                         .xsmall()
                         .selected_index(match (show_tree, show_pretty) {
@@ -803,25 +859,35 @@ fn render_timing(r: &HttpResponse, cx: &App) -> AnyElement {
     let t = &r.timing;
     let d = format::human_duration;
     let https = r.final_url.scheme() == "https";
-    let dns = match (t.dns, t.connection_reused) {
-        (Some(v), _) => d(v),
-        (None, true) => "not needed (connection reused)".into(),
-        (None, false) => "not needed (IP address)".into(),
+    let dns = match (t.dns, t.connection_reused, r.final_url.host()) {
+        (Some(v), _, _) => d(v),
+        (None, true, _) => "reused connection".into(),
+        (None, false, Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))) => {
+            "skipped (IP address)".into()
+        }
+        (None, false, _) => "not measured".into(),
     };
     let connect = match t.connect {
         Some(v) => format!(
-            "{} (includes DNS{})",
+            "{}{}",
             d(v),
-            if https { " and TLS handshake" } else { "" }
+            if https {
+                " (includes TLS handshake)"
+            } else {
+                ""
+            }
         ),
-        None => "connection reused".into(),
+        None if t.connection_reused => "reused connection".into(),
+        None => "not measured".into(),
     };
-    let tls = if https {
+    let tls = if !https {
+        "skipped (HTTP)".into()
+    } else if t.connection_reused {
+        "reused connection".into()
+    } else {
         r.tls_version
             .clone()
             .unwrap_or_else(|| "used (version not reported)".into())
-    } else {
-        "not used (http)".into()
     };
     let muted = cx.theme().muted_foreground;
     v_flex()
@@ -831,11 +897,11 @@ fn render_timing(r: &HttpResponse, cx: &App) -> AnyElement {
         .p_3()
         .text_sm()
         .child(div().text_xs().text_color(muted).pb_2().child(
-            "Measured phases of the final request. \"Not needed\" and \"reused\" mean the phase did not happen, not that it was fast.",
+            "Phases of the final request. Connection setup and TLS handshake are measured together.",
         ))
-        .child(timing_row("DNS resolution", dns, Some(true), cx))
-        .child(timing_row("Connection setup", connect, Some(true), cx))
-        .child(timing_row("TLS", tls, Some(true), cx))
+        .child(timing_row("DNS resolution", dns, t.dns.map(|_| true), cx))
+        .child(timing_row("Connection setup", connect, t.connect.map(|_| true), cx))
+        .child(timing_row("TLS", tls, (https && !t.connection_reused && r.tls_version.is_some()).then_some(true), cx))
         .child(timing_row("Request sent → headers received", d(t.time_to_headers), Some(true), cx))
         .child(timing_row("Body download", d(t.download), Some(true), cx))
         .child(timing_row("Total (incl. redirects)", d(t.total), None, cx))
@@ -1015,6 +1081,43 @@ impl Render for ResponsePanel {
             .size_full()
             .bg(cx.theme().background)
             .child(status)
+            .when_some(
+                match &self.state {
+                    State::Done(done) => done.body.schema_notes.as_ref(),
+                    _ => None,
+                },
+                |element, notes| {
+                    let theme = cx.theme().clone();
+                    element.child(
+                        v_flex()
+                            .px_3()
+                            .py_2()
+                            .max_h(px(100.))
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if notes.is_empty() {
+                                        theme.success
+                                    } else {
+                                        theme.warning
+                                    })
+                                    .child(if notes.is_empty() {
+                                        "OpenAPI response shape matches".to_owned()
+                                    } else {
+                                        format!("Schema checks · {} issue(s)", notes.len())
+                                    }),
+                            )
+                            .children(notes.iter().take(3).map(|note| {
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(note.clone())
+                            })),
+                    )
+                },
+            )
             .child(div().flex_1().min_h_0().child(body))
     }
 }

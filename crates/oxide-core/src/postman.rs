@@ -18,8 +18,9 @@ use crate::model::{
     ApiKeyLocation, Auth, Body, ClientAuthentication, FormField, KeyValue, Method, OAuth2,
     OAuth2Grant, RequestSettings, RequestSpec, TokenPlacement,
 };
-use crate::resolve::is_sensitive_header_name;
-use crate::secrets::{is_sensitive_query_name, take_auth_secrets, take_secrets};
+use crate::secrets::{
+    is_credential_field, is_sensitive_query_name, take_auth_secrets, take_secrets,
+};
 
 const SCHEMA_V21: &str = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
 
@@ -82,6 +83,26 @@ fn description(node: &Value) -> String {
     }
 }
 
+/// Gives an imported copy a distinct name without replacing workspace data.
+pub fn import_copy_name<'a>(name: &str, existing: impl IntoIterator<Item = &'a str>) -> String {
+    let existing: Vec<_> = existing.into_iter().collect();
+    let taken = |name: &str| {
+        existing
+            .iter()
+            .any(|other| other.eq_ignore_ascii_case(name))
+    };
+    if !taken(name) {
+        return name.to_owned();
+    }
+    for number in 2.. {
+        let copy = format!("{name} ({number})");
+        if !taken(&copy) {
+            return copy;
+        }
+    }
+    unreachable!()
+}
+
 /// Imports a Postman collection export (v2.0/v2.1 JSON).
 pub fn import_collection(json: &str) -> Result<CollectionImport, PostmanError> {
     let root: Value = serde_json::from_str(json).map_err(|e| PostmanError::Json(e.to_string()))?;
@@ -124,7 +145,10 @@ pub fn import_collection(json: &str) -> Result<CollectionImport, PostmanError> {
             let mut var = EnvVar::new(key, v.get("value").map(s).unwrap_or_default());
             var.enabled = !disabled(v);
             var.secret = v.get("type").and_then(Value::as_str) == Some("secret");
-            if !var.secret && is_sensitive_query_name(&var.name) && !var.value.is_empty() {
+            if !var.secret
+                && (is_sensitive_query_name(&var.name) || is_credential_field(&var.name))
+                && !var.value.is_empty()
+            {
                 var.secret = true;
                 marked.push(var.name.clone());
             }
@@ -287,36 +311,27 @@ fn convert_example(r: &Value, ix: usize, dropped: &mut usize) -> Example {
         .map(s)
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| format!("Example {}", ix + 1));
-    let mut headers = Vec::new();
-    for h in r
+    let headers = r
         .get("header")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-    {
-        let kv = KeyValue::new(
-            h.get("key").map(s).unwrap_or_default(),
-            h.get("value").map(s).unwrap_or_default(),
-        );
-        if kv.name.is_empty() {
-            continue;
-        }
-        if is_sensitive_header_name(&kv.name) {
-            *dropped += 1;
-        } else {
-            headers.push(kv);
-        }
-    }
-    let request = r.get("originalRequest").filter(|o| !o.is_null()).map(|o| {
-        let mut scratch = Ctx { notes: Vec::new() };
-        let mut spec = convert_request(o, &[], &mut scratch);
-        // Examples never hold credentials.
-        *dropped += take_secrets(&mut spec).len();
-        spec.headers
-            .retain(|h| !h.value.is_empty() || !is_sensitive_header_name(&h.name));
-        spec
-    });
-    Example {
+        .map(|header| {
+            KeyValue::new(
+                header.get("key").map(s).unwrap_or_default(),
+                header.get("value").map(s).unwrap_or_default(),
+            )
+        })
+        .filter(|header| !header.name.is_empty())
+        .collect();
+    let request = r
+        .get("originalRequest")
+        .filter(|request| !request.is_null())
+        .map(|request| {
+            let mut scratch = Ctx { notes: Vec::new() };
+            convert_request(request, &[], &mut scratch)
+        });
+    let mut example = Example {
         name,
         status: r
             .get("code")
@@ -327,7 +342,9 @@ fn convert_example(r: &Value, ix: usize, dropped: &mut usize) -> Example {
         headers,
         body: r.get("body").map(s).unwrap_or_default(),
         request,
-    }
+    };
+    *dropped += example.redact_secrets();
+    example
 }
 
 fn convert_request(req: &Value, path: &[String], ctx: &mut Ctx) -> RequestSpec {
@@ -522,6 +539,9 @@ fn convert_oauth2(list: Option<&Value>, path: &[String], ctx: &mut Ctx) -> Auth 
     let grant = match get("grant_type").as_str() {
         "client_credentials" => OAuth2Grant::ClientCredentials,
         "password_credentials" | "password" => OAuth2Grant::Password,
+        "authorization_code_with_pkce" if get("challengeMethod") != "plain" => {
+            OAuth2Grant::AuthorizationCodePkce
+        }
         // Postman's default grant is authorization code.
         "" | "authorization_code" | "authorization_code_with_pkce" | "implicit" => {
             let g = get("grant_type");
@@ -598,6 +618,8 @@ fn convert_oauth2(list: Option<&Value>, path: &[String], ctx: &mut Ctx) -> Auth 
     Auth::OAuth2(OAuth2 {
         grant,
         token_url: get("accessTokenUrl"),
+        authorization_url: get("authUrl"),
+        redirect_url: get("redirect_uri"),
         client_id: get("clientId"),
         client_secret: get("clientSecret"),
         username: get("username"),
@@ -673,44 +695,73 @@ fn convert_body(body: &Value, headers: &[KeyValue], path: &[String], ctx: &mut C
                 })
                 .collect(),
         ),
-        "formdata" => Body::Multipart(
-            list("formdata")
-                .iter()
-                .map(|e| {
-                    let name = e.get("key").map(s).unwrap_or_default();
-                    let mut field = if e.get("type").and_then(Value::as_str) == Some("file") {
-                        let src = file_src(e.get("src"));
-                        if src.is_empty() {
-                            ctx.note(
-                                path,
-                                format!(
-                                    "file field \"{name}\" has no file; choose one before sending"
-                                ),
-                            );
-                        }
-                        FormField::file(name, src)
-                    } else {
-                        FormField::text(name, e.get("value").map(s).unwrap_or_default())
+        "formdata" => {
+            let mut fields = Vec::new();
+            for entry in list("formdata") {
+                let name = entry.get("key").map(s).unwrap_or_default();
+                let enabled = !disabled(&entry);
+                let content_type = entry.get("contentType").map(s).unwrap_or_default();
+                if entry.get("type").and_then(Value::as_str) == Some("file") {
+                    let mut paths: Vec<String> = match entry.get("src") {
+                        Some(Value::Array(paths)) => paths
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                        Some(Value::String(path)) => vec![path.clone()],
+                        _ => Vec::new(),
                     };
-                    field.enabled = !disabled(e);
-                    field
-                })
-                .collect(),
-        ),
+                    paths.retain(|path| !path.trim().is_empty());
+                    if paths.is_empty() {
+                        ctx.note(
+                            path,
+                            format!("file field \"{name}\" has no file; choose one before sending"),
+                        );
+                        paths.push(String::new());
+                    }
+                    fields.extend(paths.into_iter().map(|path| FormField {
+                        content_type: content_type.clone(),
+                        enabled,
+                        ..FormField::file(&name, path)
+                    }));
+                } else {
+                    fields.push(FormField {
+                        content_type,
+                        enabled,
+                        ..FormField::text(name, entry.get("value").map(s).unwrap_or_default())
+                    });
+                }
+            }
+            Body::Multipart(fields)
+        }
         "graphql" => {
             let gql = body.get("graphql");
             let query = gql.and_then(|g| g.get("query")).map(s).unwrap_or_default();
             let variables = gql
                 .and_then(|g| g.get("variables"))
                 .map(s)
-                .filter(|v| !v.trim().is_empty())
-                .and_then(|v| serde_json::from_str::<Value>(&v).ok())
-                .unwrap_or(Value::Object(Default::default()));
+                .unwrap_or_default();
+            let variables = if variables.trim().is_empty() {
+                "{}"
+            } else {
+                variables.trim()
+            };
             ctx.note(
                 path,
-                "GraphQL body converted to a JSON body ({\"query\", \"variables\"})",
+                "GraphQL body converted to JSON with the original variables",
             );
-            Body::Json(serde_json::json!({"query": query, "variables": variables}).to_string())
+            if serde_json::from_str::<Value>(variables).is_err()
+                && crate::vars::references(variables).next().is_none()
+            {
+                ctx.note(
+                    path,
+                    "GraphQL variables are invalid JSON; correct them in Body before sending",
+                );
+            }
+            Body::Json(format!(
+                r#"{{"query":{},"variables":{variables}}}"#,
+                Value::String(query)
+            ))
         }
         "file" => {
             let src = file_src(body.get("file").and_then(|f| f.get("src")));
@@ -763,7 +814,8 @@ pub fn import_environment(json: &str) -> Result<Environment, PostmanError> {
         }
         let mut var = EnvVar::new(key, v.get("value").map(s).unwrap_or_default());
         var.enabled = v.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-        var.secret = v.get("type").and_then(Value::as_str) == Some("secret");
+        var.secret = v.get("type").and_then(Value::as_str) == Some("secret")
+            || is_credential_field(&var.name);
         env.vars.push(var);
     }
     Ok(env)
@@ -917,13 +969,14 @@ fn export_vars(vars: &[EnvVar], path: &[String], ctx: &mut Ctx, env_format: bool
     let out = vars
         .iter()
         .map(|v| {
-            let value = if v.secret && !v.value.is_empty() {
+            let secret = v.secret || is_credential_field(&v.name);
+            let value = if secret && !v.value.is_empty() {
                 removed.push(v.name.clone());
                 String::new()
             } else {
                 v.value.clone()
             };
-            let ty = if v.secret { "secret" } else { "default" };
+            let ty = if secret { "secret" } else { "default" };
             if env_format {
                 json!({"key": v.name, "value": value, "type": ty, "enabled": v.enabled})
             } else {
@@ -1043,6 +1096,14 @@ fn export_request(
 }
 
 fn export_example(e: &Example, path: &[String], ctx: &mut Ctx) -> Value {
+    let mut e = e.clone();
+    let removed = e.redact_secrets();
+    if removed > 0 {
+        ctx.note(
+            path,
+            format!("{removed} credential value(s) redacted from a saved example"),
+        );
+    }
     let json_body = e.content_type().is_some_and(|c| c.contains("json"));
     let mut o = json!({
         "name": e.name,
@@ -1164,12 +1225,18 @@ fn export_auth(auth: &Auth) -> Option<Value> {
                     match o.grant {
                         OAuth2Grant::ClientCredentials => "client_credentials",
                         OAuth2Grant::Password => "password_credentials",
+                        OAuth2Grant::AuthorizationCodePkce => "authorization_code_with_pkce",
                     },
                 ),
                 entry("accessTokenUrl", &o.token_url),
                 entry("clientId", &o.client_id),
                 entry("clientSecret", &o.client_secret),
             ];
+            if o.grant == OAuth2Grant::AuthorizationCodePkce {
+                list.push(entry("authUrl", &o.authorization_url));
+                list.push(entry("redirect_uri", &o.redirect_url));
+                list.push(entry("challengeMethod", "S256"));
+            }
             if o.grant == OAuth2Grant::Password {
                 list.push(entry("username", &o.username));
                 list.push(entry("password", &o.password));
@@ -1245,6 +1312,9 @@ fn export_body(body: &Body) -> Option<Value> {
                     } else {
                         json!({"key": f.name, "value": f.value, "type": "text"})
                     };
+                    if !f.content_type.is_empty() {
+                        o["contentType"] = json!(f.content_type);
+                    }
                     if !f.enabled {
                         o["disabled"] = Value::Bool(true);
                     }
@@ -1289,6 +1359,42 @@ mod tests {
         {"name": "Health", "request": "https://api.shop.test/health"}
       ]
     }"#;
+
+    #[test]
+    fn imports_every_file_in_a_postman_multipart_field() {
+        let imported = import_collection(
+            r#"{
+            "info":{"name":"Files"},
+            "item":[{"name":"Upload","request":{
+                "method":"POST", "url":"https://example.test/upload",
+                "body":{"mode":"formdata","formdata":[
+                    {"key":"files","type":"file","src":["report.pdf","photo.png"]},
+                    {"key":"draft","type":"file","src":["draft.pdf","draft.png"],"disabled":true},
+                    {"key":"empty","type":"file","src":[]}
+                ]}
+            }}]
+        }"#,
+        )
+        .unwrap();
+        let Item::Request(request) = &imported.collection.items[0] else {
+            panic!()
+        };
+        let Body::Multipart(parts) = &request.spec.body else {
+            panic!()
+        };
+        assert_eq!(parts.len(), 5);
+        assert!(parts.iter().all(|part| part.file));
+        assert_eq!(parts[0], FormField::file("files", "report.pdf"));
+        assert_eq!(parts[1], FormField::file("files", "photo.png"));
+        assert!(!parts[2].enabled && !parts[3].enabled);
+        assert_eq!(parts[4], FormField::file("empty", ""));
+        assert!(
+            imported
+                .notes
+                .iter()
+                .any(|note| note.message.contains("choose one"))
+        );
+    }
 
     #[test]
     fn imports_structure_and_reports_gaps() {
@@ -1512,7 +1618,7 @@ mod tests {
         );
         assert!(
             text.iter()
-                .any(|t| t.contains("2 credential value(s) in saved examples")),
+                .any(|t| t.contains("3 credential value(s) in saved examples")),
             "{text:#?}"
         );
         assert!(
@@ -1671,17 +1777,99 @@ mod tests {
     }
 
     #[test]
+    fn migration_keeps_graphql_templates_and_part_types() {
+        let collection = import_collection(r#"{
+            "info":{"name":"Migration"},
+            "item":[
+                {"name":"GraphQL","request":{"method":"POST","url":"https://example.test/graphql","body":{
+                    "mode":"graphql","graphql":{"query":"query { item { id } }","variables":"{\"id\":{{itemId}}}"}
+                }}},
+                {"name":"Multipart","request":{"method":"POST","url":"https://example.test/upload","body":{
+                    "mode":"formdata","formdata":[
+                        {"type":"text","key":"metadata","value":"{}","contentType":"application/json"},
+                        {"type":"file","key":"attachment","src":["report.txt","summary.txt"],"contentType":"text/csv"}
+                    ]
+                }}}
+            ]
+        }"#).unwrap().collection;
+        let Item::Request(graphql) = &collection.items[0] else {
+            panic!()
+        };
+        let mut variables = crate::Variables::new();
+        variables.set("itemId", "7");
+        let body = crate::resolve(&graphql.spec, &variables).unwrap().body;
+        let crate::ResolvedBody::Bytes { content, .. } = body else {
+            panic!()
+        };
+        let result: Value = serde_json::from_slice(&content).unwrap();
+        assert_eq!(result["variables"]["id"], 7);
+
+        let exported = export_collection(&collection);
+        let round_trip = import_collection(&exported.json).unwrap().collection;
+        let Item::Request(request) = &round_trip.items[1] else {
+            panic!()
+        };
+        let Body::Multipart(parts) = &request.spec.body else {
+            panic!()
+        };
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].content_type, "application/json");
+        assert_eq!(parts[1].content_type, "text/csv");
+        assert_eq!(parts[2].content_type, "text/csv");
+    }
+
+    #[test]
+    fn legacy_exports_mask_json_examples_and_environment_credentials() {
+        let mut collection = Collection::new("Login");
+        let mut request = SavedRequest::new(
+            "Login",
+            RequestSpec::new(Method::Post, "https://example.test"),
+        );
+        request.examples.push(Example {
+            name: "Response".into(),
+            headers: vec![KeyValue::new("Set-Cookie", "session=fixture-session")],
+            status: 200,
+            status_text: String::new(),
+            body: r#"{"data":[{"accessToken":"fixture-token","key":"metadata"}]}"#.into(),
+            request: None,
+        });
+        collection.items.push(Item::Request(request));
+        let result = export_collection(&collection);
+        assert!(!result.json.contains("fixture-token"));
+        assert!(!result.json.contains("fixture-session"));
+        assert!(result.json.contains("metadata"));
+        assert!(
+            result
+                .notes
+                .iter()
+                .any(|note| note.message.contains("2 credential value(s)"))
+        );
+
+        let mut environment = Environment::new("Legacy");
+        environment
+            .vars
+            .push(EnvVar::new("clientSecret", "fixture-password"));
+        assert!(
+            !export_environment(&environment)
+                .json
+                .contains("fixture-password")
+        );
+    }
+
+    #[test]
     fn environment() {
         let json = r#"{"name": "Staging", "values": [
             {"key": "base_url", "value": "https://staging.test", "enabled": true, "type": "default"},
             {"key": "token", "value": "s3cret", "enabled": true, "type": "secret"},
-            {"key": "old", "value": "x", "enabled": false}],
+            {"key": "old", "value": "x", "enabled": false},
+            {"key": "clientSecret", "value": "synthetic", "type": "default"}],
             "_postman_variable_scope": "environment"}"#;
         let env = import_environment(json).unwrap();
         assert_eq!(env.name, "Staging");
-        assert_eq!(env.vars.len(), 3);
+        assert_eq!(env.vars.len(), 4);
         assert!(env.vars[1].secret);
         assert!(!env.vars[2].enabled);
+        assert!(env.vars[3].secret);
         assert!(matches!(
             import_environment("{}"),
             Err(PostmanError::NotAnEnvironment)
